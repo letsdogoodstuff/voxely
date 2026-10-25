@@ -268,8 +268,11 @@ mode, otherwise every visible part.
 **json** writes the scene as structured data for scripts and other tools: the palette
 (`"#rrggbbaa"` by index), non-default materials, the scene tree (groups and parts with names,
 transforms, world positions and sizes, pivots, sockets, keys) and each part's voxels as
-`[x, y, z, color]` in its own coordinates, plus the animation settings. `import_file` (and the
-Import window) read it back. The full schema is at the top of `src/export_json.rs`.
+`[x, y, z, color]` in its own coordinates, every flipbook drawing, layers and the animation
+settings. The Import window (and `import_file`) reads it back as the same tree: as a new project
+it's the same scene, and added as parts it comes in as one group with its attachments, pivots,
+sockets, keys and drawings, and the timeline if the scene had none. The full schema is at the top
+of `src/export_json.rs`.
 
 ## glTF export
 

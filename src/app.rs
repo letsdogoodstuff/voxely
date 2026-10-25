@@ -646,6 +646,9 @@ pub(crate) fn open_project(path: PathBuf, r: &mut Renderer, scene: &mut Scene, e
 /// Import `path` read `how`: as a new project (named after the file), or
 /// as new parts of this scene (one undo step). Returns what came in.
 pub(crate) fn import_file(path: &Path, how: &crate::import::How, new_project: bool, add_colors: bool, r: &mut Renderer, scene: &mut Scene, ed: &mut EditState) -> Result<String> {
+    if crate::import::is_json(path) {
+        return import_json(path, new_project, add_colors, r, scene, ed);
+    }
     let models = crate::import::read(path, how)?;
     let stem = path.file_stem().map_or("import".into(), |n| n.to_string_lossy().into_owned());
     let what = crate::import::summary(&models);
@@ -659,6 +662,32 @@ pub(crate) fn import_file(path: &Path, how: &crate::import::How, new_project: bo
         Ok(format!("Imported {} as {} ({what}); Ctrl+S saves it", path.display(), ed.name()))
     } else {
         let (top, written) = crate::import::add_to_scene(scene, &models, &stem, add_colors)?;
+        ed.editor.reset();
+        ed.world_drag = None;
+        scene.settings = r.settings.clone();
+        scene.rebuild_lights();
+        r.load_scene(scene);
+        let colors = if written.is_empty() { String::new() } else { format!("; {} colors added to the palette", written.len()) };
+        Ok(format!("Imported {} as `{}` ({what}{colors})", path.display(), scene.world.label(top)))
+    }
+}
+
+/// voxely's JSON export, brought back as the same tree.
+fn import_json(path: &Path, new_project: bool, add_colors: bool, r: &mut Renderer, scene: &mut Scene, ed: &mut EditState) -> Result<String> {
+    let bytes = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
+    let doc = crate::export_json::read(&bytes)?;
+    let stem = path.file_stem().map_or("import".into(), |n| n.to_string_lossy().into_owned());
+    let what = crate::import::doc_summary(&doc);
+    if new_project {
+        let ibl = r.settings.ibl_path.clone();
+        *scene = doc.scene();
+        scene.settings.ibl_path = ibl;
+        ed.source = None;
+        ed.save_path = (1..).map(|k| if k == 1 { project_path(&stem) } else { project_path(&format!("{stem}-{k}")) }).find(|p| !p.exists()).unwrap();
+        loaded(r, scene, ed);
+        Ok(format!("Imported {} as {} ({what}); Ctrl+S saves it", path.display(), ed.name()))
+    } else {
+        let (top, written) = crate::import::add_doc(scene, doc, &stem, add_colors)?;
         ed.editor.reset();
         ed.world_drag = None;
         scene.settings = r.settings.clone();

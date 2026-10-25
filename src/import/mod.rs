@@ -303,6 +303,75 @@ pub fn add_to_scene(scene: &mut Scene, models: &[Model], name: &str, add_colors:
     Ok((top, written))
 }
 
+/// True for voxely's own JSON export, which comes in as a whole tree.
+pub fn is_json(path: &Path) -> bool {
+    ext(path) == "json"
+}
+
+/// What a JSON scene holds, for messages.
+pub fn doc_summary(doc: &crate::export_json::Doc) -> String {
+    let w = &doc.world;
+    let parts = w.models().len();
+    let voxels: usize = w.models().iter().filter_map(|&m| w.node(m)?.volume()).map(Volume::count).sum();
+    let size = w.bounds(ROOT).map_or(IVec3::ZERO, |b| b.1);
+    let anim = if w.animated() { format!(", {} frames", w.anim.frames) } else { String::new() };
+    format!("{voxels} voxels in {parts} parts, {} x {} x {}{anim}", size.x, size.y, size.z)
+}
+
+/// Add a JSON scene's whole tree (groups, attachments, pivots, sockets,
+/// keys, drawings) to `scene` as one group named `name`, right of what's
+/// there, as one undo step. Colors as in `add_to_scene`; materials come
+/// along into the slots the colors were added to. Returns the group and
+/// the palette slots written.
+pub fn add_doc(scene: &mut Scene, mut doc: crate::export_json::Doc, name: &str, add_colors: bool) -> Result<(usize, Vec<u8>)> {
+    let mut used = vec![false; 256];
+    for v in doc.world.volumes_mut() {
+        v.cells.filled().for_each(|(_, c)| used[c as usize] = true);
+    }
+    used[0] = false;
+    ensure!(used.iter().any(|&u| u), "nothing to import");
+    // One stand-in voxel per color, to share the palette matching.
+    let colors: Vec<(IVec3, [u8; 4])> = (1..256).filter(|&i| used[i]).map(|i| (IVec3::ZERO, doc.palette[i])).collect();
+    let stand_in = [Model { name: String::new(), dims: IVec3::ONE, offset: IVec3::ZERO, voxels: colors }];
+    let taken = scene.used_colors();
+    let free: Vec<u8> = if add_colors { (1..256).rev().filter(|&i| !taken[i]).map(|i| i as u8).collect() } else { Vec::new() };
+    let (map, written) = assign(&mut scene.palette, &stand_in, &free);
+    let mut remap = [0u8; 256];
+    for i in (1..256).filter(|&i| used[i]) {
+        let c = doc.palette[i];
+        remap[i] = map[&[c[0], c[1], c[2]]];
+    }
+    for v in doc.world.volumes_mut() {
+        v.cells.update_filled(|c| *c = remap[*c as usize]);
+    }
+    for &i in &written {
+        scene.materials[i as usize] = crate::scene::material(i as u32, scene.palette[i as usize], None);
+    }
+    for (i, m) in &doc.materials {
+        if written.contains(&remap[*i]) {
+            let color = scene.materials[remap[*i] as usize].color;
+            scene.materials[remap[*i] as usize] = crate::scene::GpuMaterial { color, ..*m };
+        }
+    }
+    scene.world_mode();
+    let w = &scene.world;
+    let base = w.bounds(ROOT).map_or(IVec3::ZERO, |(lo, s)| IVec3::new(lo.x + s.x + 2, lo.y, lo.z.max(0)));
+    let lo = doc.world.bounds(ROOT).map_or(IVec3::ZERO, |b| b.0);
+    let (frames, anim) = (doc.world.anim.frames, doc.world.anim.clone());
+    let top = scene.change(|w| {
+        // Bring the timeline along when this scene has none.
+        if frames > 1 && w.anim.frames < 2 {
+            w.anim = anim;
+        } else {
+            w.anim.frames = w.anim.frames.max(frames);
+        }
+        w.graft(&doc.world, name, base - lo)
+    });
+    scene.set_frame(scene.world.frame);
+    scene.picked = vec![top];
+    Ok((top, written))
+}
+
 /// What an import brought in, for messages.
 pub fn summary(models: &[Model]) -> String {
     let voxels: usize = models.iter().map(|m| m.voxels.len()).sum();
@@ -372,5 +441,39 @@ mod tests {
         assert_eq!(parts[1].offset, IVec3::new(max, 0, 0));
         assert_eq!(parts[1].voxels[0].0, IVec3::new(5, 1, 0));
         assert_eq!(parts[1].dims, IVec3::new(10, 2, 1));
+    }
+
+    #[test]
+    fn json_added_as_parts_keeps_its_tree() {
+        let mut w = World::empty();
+        let rig = crate::rig::humanoid(&mut w, IVec3::ZERO, 1, "", (10, 20, 30));
+        w.anim.frames = 8;
+        crate::rig::apply_motion(&mut w, Some(rig), "walk", 8, 1.0).unwrap();
+        let mut palette = crate::vox::default_palette();
+        palette[10] = [1, 2, 3, 255];
+        let src = Scene::from_world(w, palette);
+        let doc = crate::export_json::read(crate::export_json::to_string(&src).as_bytes()).unwrap();
+        let mut scene = Scene::empty(IVec3::new(4, 4, 4));
+        let before = scene.world.models().len();
+        let (top, written) = add_doc(&mut scene, doc, "walker", true).unwrap();
+        assert!(!written.is_empty());
+        let w = &scene.world;
+        assert_eq!(w.label(top), "walker");
+        let mut under = Vec::new();
+        w.visit(top, &mut |id, _| under.push(id));
+        let mut orig = Vec::new();
+        src.world.visit(ROOT, &mut |id, _| orig.push(id));
+        assert_eq!(under.len(), orig.len());
+        assert_eq!(w.models().len(), before + src.world.models().len());
+        // Keys and attachments came along; the timeline too.
+        let keys: usize = under.iter().filter_map(|&i| w.node(i)).map(|n| n.keys.len()).sum();
+        let want: usize = src.world.nodes.iter().flatten().map(|n| n.keys.len()).sum();
+        assert_eq!((keys, w.anim.frames), (want, 8));
+        assert!(under.iter().any(|&i| w.node(i).is_some_and(|n| !n.is_group() && w.node(n.parent.unwrap()).is_some_and(|p| !p.is_group()))));
+        // The odd color found a slot holding the same color.
+        let used: Vec<u8> = under.iter().filter_map(|&i| w.node(i)?.volume()).flat_map(|v| v.filled().map(|(_, c)| c).collect::<Vec<_>>()).collect();
+        assert!(used.iter().any(|&c| scene.palette[c as usize] == [1, 2, 3, 255]));
+        // It sits right of what was there.
+        assert!(w.bounds(top).unwrap().0.x >= 4);
     }
 }

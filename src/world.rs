@@ -534,6 +534,41 @@ impl World {
         id
     }
 
+    /// Copy all of `other` into a new top-level group named `name`, moved
+    /// by `at`. Its nodes on layers this tree lacks go on the first layer.
+    pub fn graft(&mut self, other: &World, name: &str, at: IVec3) -> usize {
+        let layer = self.layers.first().map_or(-1, |l| l.id);
+        let g = self.push(ROOT, Node { t: at, ..Node::new(name, Some(ROOT), layer, Kind::Group) });
+        for c in other.node(ROOT).map(|n| n.children.clone()).unwrap_or_default() {
+            self.graft_node(other, c, g, layer);
+        }
+        g
+    }
+
+    fn graft_node(&mut self, other: &World, id: usize, parent: usize, layer: i32) {
+        let Some(mut n) = other.node(id).cloned() else { return };
+        let children = std::mem::take(&mut n.children);
+        n.parent = Some(parent);
+        if !self.layers.iter().any(|l| l.id == n.layer) {
+            n.layer = layer;
+        }
+        let new = self.push(parent, n);
+        for c in children {
+            self.graft_node(other, c, new, layer);
+        }
+    }
+
+    /// Every model and flipbook drawing.
+    pub fn volumes_mut(&mut self) -> impl Iterator<Item = &mut Volume> {
+        self.nodes.iter_mut().flatten().flat_map(|n| {
+            let main = match &mut n.kind {
+                Kind::Model(v) => Some(v),
+                Kind::Group => None,
+            };
+            main.into_iter().chain(n.flip.iter_mut().filter_map(|s| s.volume.as_mut()))
+        })
+    }
+
     /// Copy a node (and everything under it) next to the original.
     pub fn duplicate(&mut self, id: usize) -> Option<usize> {
         let parent = self.node(id)?.parent?;

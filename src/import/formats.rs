@@ -291,72 +291,20 @@ fn xraw(b: &[u8]) -> Result<Model> {
 
 // ---------------------------------------------------------------- json
 
-/// voxely's JSON export (schema in `export_json`), one model per part.
+/// voxely's JSON export (schema in `export_json`), one model per part,
+/// placed in the world. (The app reads it as a whole tree instead, with
+/// `export_json::read`.)
 fn json(b: &[u8]) -> Result<Vec<Model>> {
-    use serde_json::Value;
-    let doc: Value = serde_json::from_slice(b).context("json: not valid JSON")?;
-    ensure!(doc.get("format").and_then(Value::as_str) == Some("voxely"), "json: not a voxely export (needs \"format\": \"voxely\")");
-    let version = doc.get("version").and_then(Value::as_u64).unwrap_or(0);
-    ensure!((1..=crate::export_json::VERSION).contains(&version), "json: unsupported version {version}");
-    let hex = |v: &Value| -> Option<[u8; 4]> {
-        let s = v.as_str()?.strip_prefix('#')?;
-        let byte = |i: usize| u8::from_str_radix(s.get(i..i + 2)?, 16).ok();
-        match s.len() {
-            6 | 8 => Some([byte(0)?, byte(2)?, byte(4)?, 255]),
-            _ => None,
-        }
-    };
-    let palette: Vec<[u8; 4]> = match doc.get("palette").and_then(Value::as_array) {
-        Some(p) => p.iter().enumerate().map(|(i, c)| hex(c).with_context(|| format!("json: bad palette entry {i}"))).collect::<Result<_>>()?,
-        None => bail!("json: no palette"),
-    };
-    let ints = |v: Option<&Value>, what: &str| -> Result<[i64; 3]> {
-        let a = v.and_then(Value::as_array).filter(|a| a.len() == 3).with_context(|| format!("json: {what} must be [x, y, z]"))?;
-        let n: Vec<i64> = a.iter().filter_map(Value::as_i64).collect();
-        ensure!(n.len() == 3, "json: {what} must be whole numbers");
-        Ok([n[0], n[1], n[2]])
-    };
-    let rot = |v: Option<&Value>| -> Result<crate::world::Rot> {
-        let Some(v) = v else { return Ok(crate::world::Rot::IDENTITY) };
-        let m: [[i32; 3]; 3] = serde_json::from_value(v.clone()).context("json: rotation must be 3 rows of 3")?;
-        let r = crate::world::Rot { m };
-        let unit = |row: &[i32; 3]| row.iter().filter(|&&x| x != 0).count() == 1 && row.iter().all(|&x| x.abs() <= 1);
-        ensure!(m.iter().all(unit) && r.mul(&r.inverse()) == crate::world::Rot::IDENTITY, "json: rotation must be 90° turns or flips");
-        Ok(r)
-    };
-    let models = doc.get("models").and_then(Value::as_array).context("json: no models")?;
-    let mut out = Vec::new();
-    for (k, m) in models.iter().enumerate() {
-        let what = format!("json model {k}");
-        let [x, y, z] = ints(m.get("size"), "size")?;
-        let size = dims(&what, x, y, z)?;
-        let [px, py, pz] = ints(m.get("position"), "position")?;
-        let position = IVec3::new(to_i32(&what, px)?, to_i32(&what, py)?, to_i32(&what, pz)?);
-        let r = rot(m.get("rotation"))?;
-        let world = r.extent(size);
-        // Local cell to the turned box: each output axis reads one local
-        // axis, mirrored when its sign is negative.
-        let turn = |v: IVec3| {
-            let mut o = IVec3::ZERO;
-            for i in 0..3 {
-                let j = (0..3).find(|&j| r.m[i][j] != 0).unwrap_or(i);
-                o[i] = if r.m[i][j] > 0 { v[j] } else { size[j] - 1 - v[j] };
-            }
-            o
-        };
-        let mut voxels = Vec::new();
-        for (i, v) in m.get("voxels").and_then(Value::as_array).with_context(|| format!("{what}: no voxels"))?.iter().enumerate() {
-            let n: Vec<i64> = v.as_array().map(|a| a.iter().filter_map(Value::as_i64).collect()).unwrap_or_default();
-            ensure!(n.len() == 4, "{what}: voxel {i} must be [x, y, z, color]");
-            let p = IVec3::new(n[0] as i32, n[1] as i32, n[2] as i32);
-            ensure!(n[..3].iter().zip(size.to_array()).all(|(&a, s)| (0..s as i64).contains(&a)), "{what}: voxel {i} is outside its size");
-            let c = usize::try_from(n[3]).ok().filter(|c| (1..palette.len()).contains(c)).with_context(|| format!("{what}: voxel {i} has bad color {}", n[3]))?;
-            voxels.push((turn(p), palette[c]));
-        }
-        let name = m.get("name").and_then(Value::as_str).unwrap_or_default().to_string();
-        out.push(Model { name, dims: world, offset: position, voxels });
-    }
-    Ok(out)
+    let doc = crate::export_json::read(b)?;
+    let w = &doc.world;
+    Ok(w.models()
+        .into_iter()
+        .filter_map(|id| {
+            let (v, offset) = w.checkout(id)?;
+            let voxels = v.filled().map(|(p, c)| (p, doc.palette[c as usize])).collect();
+            Some(Model { name: w.label(id), dims: v.dims, offset, voxels })
+        })
+        .collect())
 }
 
 // ---------------------------------------------------------------- vxl
@@ -1425,13 +1373,12 @@ mod tests {
         assert!(format!("{err:#}").contains("not a voxely export"), "{err:#}");
         assert!(parse("json", b"{nope").is_err());
         let bad = |models: &str| {
-            let doc = format!(r##"{{"format":"voxely","version":1,"palette":["#00000000","#ff0000ff"],"models":[{models}]}}"##);
+            let doc = format!(r##"{{"format":"voxely","version":1,"palette":["#00000000","#ff0000ff"],"nodes":[{{"id":1,"type":"part","model":0}}],"models":[{models}]}}"##);
             parse("json", doc.as_bytes())
         };
         assert!(bad(r#"{"size":[1,1,1],"position":[0,0,0],"voxels":[[0,0,0,1]]}"#).is_ok());
         assert!(bad(r#"{"size":[1,1,1],"position":[0,0,0],"voxels":[[1,0,0,1]]}"#).is_err());
         assert!(bad(r#"{"size":[1,1,1],"position":[0,0,0],"voxels":[[0,0,0,2]]}"#).is_err());
-        assert!(bad(r#"{"size":[1,1,1],"position":[0,0,0],"rotation":[[1,1,0],[0,1,0],[0,0,1]],"voxels":[]}"#).is_err());
         assert!(bad(r#"{"size":[0,1,1],"position":[0,0,0],"voxels":[]}"#).is_err());
         assert!(crate::import::is_importable(Path::new("x.JSON")));
         assert_eq!(crate::import::default_how(Path::new("x.json")), Some(crate::import::How::Voxels));
