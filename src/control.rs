@@ -104,7 +104,13 @@ and warn when shapes were clipped by the canvas. get_slice / get_projection give
 checkpoint / restore snapshot the whole scene before risky changes; autosave saves every 25 edits. \
 save_stamp / place_stamp reuse pieces; apply_palette_preset loads a coherent palette; \
 voxelize_image turns a picture into voxels. \
-With a reference image or photo (any subject: character, animal, vehicle, building, scene), \
+Users often send a picture to turn into voxels, very often of a WHOLE SCENE (ground, buildings, props, \
+characters, background), not just one subject: read get_guide image and follow the build_from_image prompt. \
+analyze_scene estimates depth (a local model), the camera and numbered regions; set_regions lets you name, \
+merge and outline them; build_scene_from_image builds every region as its own placed, colored part; \
+compare_to_image scores the voxel scene from the picture's own camera per region; paint_from_image recolors \
+from it; view_from_image shows the picture's view. \
+With a straight-on reference sheet (front/side/back views of one subject), \
 measure instead of eyeballing: analyze_image finds the views and colors, set_reference stores a view, \
 reference_profile gives its silhouette as voxel rows to build from, paint_from_reference colors the model \
 from it, and compare_reference scores the model \
