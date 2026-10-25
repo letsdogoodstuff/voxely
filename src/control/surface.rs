@@ -16,7 +16,7 @@ mod presets;
 pub struct State {
     /// Palette slots this session filled (presets, image colors); later
     /// free-slot searches skip them even before voxels use them.
-    reserved: Vec<u8>,
+    pub(crate) reserved: Vec<u8>,
 }
 
 pub const PART_TOOLS: &[&str] = &["vary_colors", "shade_edges", "paint_faces", "voxelize_image"];
