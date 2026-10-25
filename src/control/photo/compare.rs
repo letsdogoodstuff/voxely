@@ -887,8 +887,12 @@ pub struct PaintOpts {
 /// What painting from the photo would change: per part, world cells and
 /// their new colors; plus the visible voxels considered.
 pub fn plan_paint(vol: &Volume, owners: &[u32], origin: IVec3, shot: &Shot, pic: &Pic, palette: &[[u8; 4]], o: &PaintOpts) -> (BTreeMap<u32, Vec<(IVec3, u8)>>, usize) {
-    // Mean photo color per visible voxel.
-    let mut acc: HashMap<u32, (Vec3, u32, Hit)> = HashMap::new();
+    // The commonest palette color among the pixels each visible voxel
+    // covers (not the mean: a voxel straddling two picture blocks takes one
+    // block's color instead of a blend of both, so voxel art stays crisp).
+    let labs: Vec<(u8, Vec3)> = o.allowed.iter().map(|&c| (c, oklab(palette[c as usize]))).collect();
+    let nearest = |want: Vec3| labs.iter().min_by(|x, y| delta_e(x.1, want).total_cmp(&delta_e(y.1, want))).map(|b| b.0).unwrap_or(1);
+    let mut acc: HashMap<u32, (HashMap<u8, f32>, Hit)> = HashMap::new();
     for (i, hit) in shot.hits.iter().enumerate() {
         let Some(h) = hit else { continue };
         if o.parts.as_ref().is_some_and(|l| !l.contains(&h.owner)) {
@@ -901,13 +905,10 @@ pub fn plan_paint(vol: &Volume, owners: &[u32], origin: IVec3, shot: &Shot, pic:
         if !ok {
             continue;
         }
-        let e = acc.entry(h.cell).or_insert((Vec3::ZERO, 0, *h));
-        e.0 += pic.lab[i];
-        e.1 += 1;
+        let e = acc.entry(h.cell).or_insert_with(|| (HashMap::new(), *h));
+        *e.0.entry(nearest(pic.lab[i])).or_default() += 1.0;
     }
-    let labs: Vec<(u8, Vec3)> = o.allowed.iter().map(|&c| (c, oklab(palette[c as usize]))).collect();
-    let nearest = |want: Vec3| labs.iter().min_by(|x, y| delta_e(x.1, want).total_cmp(&delta_e(y.1, want))).map(|b| b.0).unwrap_or(1);
-    let mut chosen: HashMap<u32, u8> = acc.iter().map(|(&c, v)| (c, nearest(v.0 / v.1 as f32))).collect();
+    let mut chosen: HashMap<u32, u8> = acc.iter().map(|(&c, v)| (c, v.0.iter().max_by(|a, b| a.1.total_cmp(b.1).then(b.0.cmp(a.0))).map_or(1, |x| *x.0))).collect();
     // Majority filter over neighbouring painted voxels of the same part.
     for _ in 0..o.clean {
         let prev = chosen.clone();
@@ -943,7 +944,7 @@ pub fn plan_paint(vol: &Volume, owners: &[u32], origin: IVec3, shot: &Shot, pic:
     }
     let mut edits: BTreeMap<u32, Vec<(IVec3, u8)>> = BTreeMap::new();
     for (&cell, &best) in &chosen {
-        let hit = acc[&cell].2;
+        let hit = acc[&cell].1;
         let owner = hit.owner;
         let mut p = vol.position(cell as usize);
         for _ in 0..o.depth {
@@ -998,7 +999,7 @@ pub fn tools() -> Vec<Value> {
         ),
         tool(
             "paint_from_image",
-            "Color the scene from the photo through the photo's own camera (the perspective version of paint_from_reference): every voxel visible from the photo camera takes the average photo color of the pixels it covers, matched to the nearest allowed palette color (OKLab, lightness counted half), then a majority filter over neighbouring voxels removes speckle. \
+            "Color the scene from the photo through the photo's own camera (the perspective version of paint_from_reference): every voxel visible from the photo camera takes the commonest allowed palette color among the pixels it covers (OKLab, lightness counted half), so voxel-art blocks stay crisp; `clean` adds a majority filter for noisy photos. \
              A part built from a region takes colors only from that region's pixels, so edges don't pick up the background. Only what the camera sees is painted (use depth to paint a few voxels into the surface); hidden sides keep their colors. Each part changed is one undo step. Then compare_to_image to check.",
             json!({
                 "regions": regions,
@@ -1008,7 +1009,7 @@ pub fn tools() -> Vec<Value> {
                 "keep": { "type": "array", "items": { "type": ["integer", "string"] }, "description": "Colors never painted over (e.g. emissive eyes, lava you placed by hand)" },
                 "only_color": { "type": "array", "items": { "type": ["integer", "string"] }, "description": "Paint only voxels that currently have one of these colors" },
                 "depth": { "type": "integer", "minimum": 1, "maximum": 8, "description": "Voxels deep to paint from the visible surface, within the same part (default 1)" },
-                "clean": { "type": "integer", "minimum": 0, "maximum": 4, "description": "Majority-filter passes over the chosen colors (default 1; 0 = raw)" },
+                "clean": { "type": "integer", "minimum": 0, "maximum": 4, "description": "Majority-filter passes over the chosen colors (default 0: each voxel already takes the commonest color of its pixels; 1+ smooths noisy photos)" },
                 "camera": camera.clone(),
                 "placement": placement.clone(),
             }),
@@ -1326,7 +1327,7 @@ fn paint_from_image(ctx: &mut Ctx, a: &Value) -> Result<Vec<Value>> {
         parts: Some(parts),
         part_regions,
         depth: int(a, "depth").unwrap_or(1).clamp(1, 8) as i32,
-        clean: int(a, "clean").unwrap_or(1).clamp(0, 4) as u32,
+        clean: int(a, "clean").unwrap_or(0).clamp(0, 4) as u32,
     };
     // Finer than measuring, so small voxels far away still get samples.
     let (gw, gh, _) = grid_size(s.img.w, s.img.h, None, 900);

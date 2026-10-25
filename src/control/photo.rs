@@ -10,6 +10,7 @@ mod build;
 mod camera;
 mod compare;
 mod depth;
+mod pitch;
 
 use std::path::{Path, PathBuf};
 
@@ -119,10 +120,15 @@ pub fn load_photo<'a>(st: &'a mut State, path: &Path) -> Result<&'a Photo> {
 
 pub const PART_TOOLS: &[&str] = &[];
 
+/// Automatic builds from depth and photo-colored painting make lumpy,
+/// speckled models, so agents aren't offered them (they still dispatch).
+const UNLISTED: &[&str] = &["build_scene_from_image", "paint_from_image"];
+
 pub fn tools() -> Vec<Value> {
     let mut t = analyze::tools();
     t.extend(build::tools());
     t.extend(compare::tools());
+    t.retain(|t| !UNLISTED.contains(&t["name"].as_str().unwrap_or("")));
     t
 }
 

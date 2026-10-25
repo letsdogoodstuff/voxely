@@ -113,7 +113,7 @@ pub fn tools() -> Vec<Value> {
         ),
         tool(
             "paint_from_reference",
-            "Color the model from a reference view: every voxel visible from that view (across all parts, so whatever is in front gets painted, not what it hides) takes the reference's color at that spot, matched to the nearest allowed palette color (OKLab, lightness counted half since references are shaded). \
+            "Copies the reference's colors INCLUDING its lighting, which shows up as speckle and muddy shading; not the house style (pick flat colors from the sheet instead). Use it only when the user asks for a painted copy. Color the model from a reference view: every voxel visible from that view (across all parts, so whatever is in front gets painted, not what it hides) takes the reference's color at that spot, matched to the nearest allowed palette color (OKLab, lightness counted half since references are shaded). \
              Gets straps, trim, faces, markings, liveries and facades right in one call; then shade and fix by hand. Aligned like compare_reference (pinned scale if set, else fit). Run it per view (front, then back and sides) on a finished shape; later views only repaint what they see. Each part changed is one undo step.",
             json!({
                 "view": view,

@@ -39,13 +39,14 @@ pub fn tools() -> Vec<Value> {
         DESCRIPTION,
         json!({
             "path": { "type": "string", "description": "Picture file (PNG/JPEG); default: the photo already loaded by analyze_scene or the last build" },
-            "size": { "type": "integer", "description": "Voxels across the scene's widest horizontal extent, max 512. Default 128, raised (up to 480) until the main object is about 80 voxels tall. Larger = more detail everywhere" },
+            "size": { "type": "integer", "description": "Voxels across the scene's widest horizontal extent, max 800. Default: from the main object. Voxel art (a block grid in the picture) is ALWAYS matched one picture block = one voxel; for photos the main object gets about 80 voxels of height. Larger = more detail everywhere" },
+            "block_pixels": { "type": "number", "description": "Voxel art: pixels per block of the main object, if the measured block size is wrong (see the report)" },
             "regions": { "type": "array", "items": region, "description": "Regions to build (default: every region except sky)" },
             "polygons": { "type": "array", "description": "Standalone region outlines (replace any analysis): [{name, kind: object|ground|backdrop|sky, points: [[x, y], ...]}] in picture pixels (or 0..1 fractions). Draw big areas first (ground, walls), then things in front (the character) — later polygons win", "items": { "type": "object" } },
             "rest": { "type": "string", "enum": ["backdrop", "object", "ground", "sky", "none"], "description": "With polygons: what pixels no polygon covers become (default backdrop, built as region `rest`; sky or none = not built)" },
             "fill": { "description": "How hidden geometry is made: one mode for all regions, or [{region, mode, thickness?}]. Modes: relief (a shell `thickness` voxels deep behind the visible surface), solid (rounded extrusion as thick as the region is wide), mirror (symmetric front/back about the object's mid-depth: characters, statues, vehicles, trees), ground (filled down to z=0). Defaults: ground→ground, object→solid, backdrop→relief 2" },
             "detail": { "type": "array", "items": { "type": "object" }, "description": "[{region, scale}]: voxel density per region, 1 = full (default), 0.5 = 2x2x2 blocks (chunkier far scenery)" },
-            "colors": { "type": "integer", "description": "Palette colors to make from the picture (default 32, 4..128)" },
+            "colors": { "type": "integer", "description": "Palette colors to make from the picture (default 64, 4..160)" },
             "palette_range": { "type": "array", "items": { "type": "integer" }, "description": "[first, last] palette slots to write the colors into (default: free slots)" },
             "fov": { "type": "number", "description": "Camera vertical field of view in degrees (default: analysis, else 50)" },
             "pitch": { "type": "number", "description": "Degrees the camera looks down (default: analysis, else fitted to the ground region, else 15)" },
@@ -1352,7 +1353,7 @@ struct Built {
 /// Regions, camera, placement, palette and part volumes from the photo in
 /// `st` (sets st.labels / st.regions when given polygons, and st.cam).
 fn compute(st: &mut State, a: &Value) -> Result<Built> {
-    let mut size = int(a, "size").unwrap_or(128).clamp(16, 512) as f32;
+    let mut size = int(a, "size").unwrap_or(128).clamp(16, 800) as f32;
     let (w, h) = {
         let p = st.photo.as_ref().context("no picture loaded; pass `path`")?;
         (p.img.w, p.img.h)
@@ -1461,12 +1462,34 @@ fn compute(st: &mut State, a: &Value) -> Result<Built> {
     let hero = (0..plans.len()).filter(|&k| plans[k].kind == RegionKind::Object).max_by_key(|&k| (things[k], surfaces[k].len()));
     if let (None, Some(k)) = (get(a, "size"), hero) {
         let (hero, ids) = (&plans[k], &surfaces[k]);
-        let mut zs: Vec<f32> = ids.iter().step_by((ids.len() / 20_000).max(1)).map(|&i| photo_pts[i].z * place.scale).collect();
+        let step = (ids.len() / 20_000).max(1);
+        let mut zs: Vec<f32> = ids.iter().step_by(step).map(|&i| photo_pts[i].z * place.scale).collect();
         let tall = percentile(&mut zs, 0.98) - percentile(&mut zs, 0.02);
-        if tall > 1.0 && tall < HERO {
-            size = (size * HERO / tall).min(480.0).round();
+        // Voxel art: one picture block = one voxel, always (the picture's
+        // own detail). Otherwise enough voxels for the subject to read.
+        let r = st.region(hero.id).map(|r| r.bbox);
+        let pitch = num(a, "block_pixels").map(|p| (p as f32, 1.0)).or_else(|| {
+            let id = hero.id;
+            super::pitch::voxel_pitch(&photo.img, &|x, y| labels[y * w + x] == id, r?)
+        });
+        let target = match pitch {
+            Some((p, conf)) if p >= 2.0 => {
+                let mut vs: Vec<f32> = ids.iter().step_by(step).map(|&i| (i / w) as f32).collect();
+                let px_tall = percentile(&mut vs, 0.98) - percentile(&mut vs, 0.02);
+                notes.push(format!(
+                    "Voxel art: `{}` is drawn with {p:.1}-pixel blocks (confidence {:.0}%), so it is built {:.0} voxels tall to keep every picture block (pass `block_pixels` if the measured block size is wrong).",
+                    hero.name,
+                    conf * 100.0,
+                    px_tall / p
+                ));
+                Some(px_tall / p)
+            }
+            _ => (tall < HERO).then_some(HERO),
+        };
+        if let Some(target) = target.filter(|_| tall > 1.0) {
+            size = (size * target / tall).clamp(16.0, 800.0).round();
             place = choose_placement(&samples, size);
-            notes.push(format!("Size {size}: chosen so `{}` is about {HERO} voxels tall (pass `size` to override).", hero.name));
+            notes.push(format!("Size {size}: `{}` is about {target:.0} voxels tall (pass `size` to override).", hero.name));
         }
     }
     // Level of detail like the picture's own: a region k times farther than
@@ -1504,7 +1527,7 @@ fn compute(st: &mut State, a: &Value) -> Result<Built> {
 
     // Palette: a few shades per region (k-means over pixels weighted by the
     // voxel area they cover), merged across regions.
-    let k_total = int(a, "colors").unwrap_or(32).clamp(4, 128) as usize;
+    let k_total = int(a, "colors").unwrap_or(64).clamp(4, 160) as usize;
     let mut shares: Vec<(u16, f32)> = plans.iter().map(|p| (p.id, 0.0)).collect();
     for i in (0..w * h).filter(|&i| built[i]) {
         if let Some(s) = shares.iter_mut().find(|s| s.0 == labels[i]) {
