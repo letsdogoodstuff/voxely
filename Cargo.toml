@@ -13,6 +13,7 @@ egui-winit = "0.37"
 env_logger = "0.11.11"
 glam = "0.34.1"
 log = "0.4.34"
+ort = "=2.0.0-rc.10"
 naga = { version = "30.0.1", features = ["glsl-in"] }
 png = "0.18.1"
 pollster = "1.0.1"
