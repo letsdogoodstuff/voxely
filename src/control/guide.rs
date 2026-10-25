@@ -17,12 +17,52 @@ const TOPICS: &[(&str, &str, &str)] = &[
     ("color", "Choosing palettes and shading by hand", COLOR),
     ("rendering", "Materials, lighting and final renders", RENDERING),
     ("game_export", "Making models that work in game engines (glTF, pivots, sockets)", GAME_EXPORT),
-    ("reference", "Building from a reference image or photo: measuring, profiles, comparing", REFERENCE),
+    ("image", "Any picture or photo to voxels: whole scenes, single photos, which workflow to use", IMAGE),
+    ("reference", "Building from a turnaround sheet or straight-on views: measuring, profiles, comparing", REFERENCE),
     ("animal", "Animals and creatures with organic bodies", ANIMAL),
     ("vehicle", "Cars, ships, aircraft and other vehicles", VEHICLE),
     ("world", "Landscapes, terrain and large scenes", WORLD),
     ("scripting", "run_script patterns: util shapes, noise, Volume helpers", SCRIPTING),
 ];
+
+const IMAGE: &str = "\
+PICTURES TO VOXELS (any picture a user sends)
+- First decide what the user wants, from their words and the picture: the WHOLE SCENE (everything in the \
+frame: ground, buildings, props, characters, background) or ONE SUBJECT from it. If they don't say and the \
+picture is a full scene, build the whole scene. Then pick the workflow:
+  * A whole scene, or any single photo taken at an angle (perspective, busy background): the scene workflow \
+below (analyze_scene, set_regions, build_scene_from_image, compare_to_image).
+  * A turnaround or model sheet (straight-on front/side/back on a plain background): the reference workflow \
+(get_guide reference: analyze_image, set_reference, compare_reference). It measures more exactly.
+- Scene workflow:
+  1) analyze_scene on the picture: local depth estimation, the camera (found from the floor when one is \
+visible) and numbered regions with kinds (object, ground, sky, backdrop). Look at the region image next to the \
+picture.
+  2) set_regions: you can see the picture, so fix the segmentation. Merge pieces of one thing, name every \
+important object (knight, left_arch, skull, lava, car, house), set kinds (sky is not built, backdrop is a thin \
+relief), and trace a polygon around anything the automatic regions got wrong. Name things the user will want \
+to edit or animate separately.
+  3) build_scene_from_image: every region becomes its own part placed where the picture puts it, colored from \
+the picture with a palette built from it (glowing things emissive), with the hidden back filled in (mirror for \
+characters, statues, vehicles and trees; solid for rocks and buildings; ground for floors; relief for far \
+scenery). Size: 96-160 voxels across for a diorama; give the focal subject a higher detail scale than the \
+background so it gets enough voxels for a face (40+ voxels tall).
+  4) compare_to_image renders the voxel scene from the picture's own camera and scores it per region (shape, \
+color, depth order) with a diff image. Fix the worst regions first.
+  5) Refine: the depth-built parts are a block-out. For the focal subject (a character, a car, a hero building) \
+rebuild it cleanly by hand or with run_script at the same place and size (use the part's bounds), then \
+paint_from_image colors it from the picture. Keep background parts mostly as built, cleaned up (fill holes, \
+square off architecture, flatten floors).
+  6) view_from_image and render to see it like the picture; also render a 3/4 view, since the scene must hold \
+up from other angles. Materials (emit for lava, crystals, eyes, lamps; glass for water and windows) and \
+set_render_settings (fog, sky, light color) carry the mood. save_file after every stage.
+- Hidden sides: one picture shows one side. Invent the rest the way the subject is built: mirror symmetric \
+things, continue materials and patterns around, keep capes, hair and roofs believable from behind, and say \
+what you invented.
+- Voxel-art pictures: if the picture is already voxel art, count its voxels (how many blocks tall the subject \
+is) and use that as the size, so one picture voxel becomes one model voxel.
+- Photos of real things: simplify. Keep the big shapes and the key colors; drop texture noise, reflections and \
+tiny clutter. A palette of 3-5 shades per material reads better than the photo's thousands of colors.";
 
 const REFERENCE: &str = "\
 BUILDING FROM A REFERENCE IMAGE (any subject)
@@ -214,6 +254,25 @@ grip or base.
 /// arguments, so everything given is joined into it); `{request}` in the
 /// template is replaced with it.
 const PROMPTS: &[(&str, &str, &str)] = &[
+    (
+        "build_from_image",
+        "Turn any picture into voxels: a whole scene, a photo of something, or a character sheet",
+        "Turn this picture into voxels in voxely: {request}\n\
+Call get_guide for topics image and craft first. Decide (and say) whether the user wants the whole scene or \
+one subject; a full scene with no instruction means the whole scene. A straight-on turnaround sheet on a plain \
+background follows the build_from_reference workflow instead. Otherwise:\n\
+1) new_project; analyze_scene on the picture; say what each region is.\n\
+2) set_regions: merge, name and re-kind regions (sky, ground, backdrop, objects), tracing polygons where the \
+automatic split is wrong, until every important object is its own named region.\n\
+3) build_scene_from_image with a size that fits the scene (96-160 across) and a higher detail scale for the \
+focal subject; save_file.\n\
+4) compare_to_image; fix the worst regions; repeat while it improves.\n\
+5) Refine the focal subject(s): rebuild cleanly in place (get_guide for the subject: character, animal, \
+vehicle, building), then paint_from_image; tidy background parts (holes, flat floors, square walls). \
+Materials (emit, glass) and set_render_settings for the mood. save_file after each stage.\n\
+6) compare_to_image again and report the per-region scores; view_from_image and render, plus a 3/4 render; \
+save_file.",
+    ),
     (
         "build_from_reference",
         "Build anything (character, creature, vehicle, building, scene) from a reference image and measure it against the image",
