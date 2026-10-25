@@ -81,6 +81,11 @@ pub struct State {
     /// Region id per pixel (row-major, picture size); 0 = none.
     pub labels: Vec<u16>,
     pub regions: Vec<Region>,
+    /// Regions that look emissive (lava, crystals, lamps), by id.
+    pub glow: Vec<u16>,
+    /// Height (z) of the floor in photo space, when analyze_scene found a
+    /// level floor (the camera is then `-floor_z` above it).
+    pub floor_z: Option<f32>,
     /// Set once the scene is built: photo space to world.
     pub place: Option<Placement>,
     /// Region id to the part built from it.
@@ -104,6 +109,8 @@ pub fn load_photo<'a>(st: &'a mut State, path: &Path) -> Result<&'a Photo> {
         st.cam = None;
         st.labels.clear();
         st.regions.clear();
+        st.glow.clear();
+        st.floor_z = None;
         st.place = None;
         st.parts.clear();
     }
