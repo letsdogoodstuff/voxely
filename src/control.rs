@@ -23,7 +23,6 @@ use crate::ui::{Op, TransformKind};
 mod build;
 pub mod guide;
 mod inspect;
-mod photo;
 mod reference;
 pub(crate) mod surface;
 mod view;
@@ -34,7 +33,6 @@ pub struct ToolState {
     pub last_edit: Option<LastEdit>,
     pub build: build::State,
     pub inspect: inspect::State,
-    pub photo: photo::State,
     pub reference: reference::State,
     pub surface: surface::State,
 }
@@ -104,7 +102,7 @@ deliberate accents, and small details placed by hand (eyes with pupils and highl
 trim, emblems). The renderer does the lighting, so never paint shading, noise or speckle. Designing \
 from your head, a character is 32-48 voxels tall. With a picture, it is the design reference: read its \
 parts, proportions, flat colors and recognizable details, then build them cleanly; if the picture is \
-voxel art, match its block size (one picture block = one voxel; analyze_scene or analyze_image measures \
+voxel art, match its block size (one picture block = one voxel; analyze_image measures \
 it). get_guide (craft, character, image, ...) has more.
 
 Scenes are a tree of parts (models) and groups. Voxel tools work on one part at a time, in that part's own coordinates (0..size-1): the part being edited (see get_scene_info), or the one named by a tool's `part` argument. Build separate pieces (body, head, arms, legs, gear, props) as separate parts with create_part, place them with transform_part and group_parts, inspect with list_parts. Pivots (set_pivot), sockets (set_socket) and transform_part attach_to make a skeleton for animation and glTF export. Part positions are world voxel coordinates of the part's minimum corner. run_script runs one JavaScript program that calls every tool (voxely.<camelCaseName>) for repetitive or exactly computed layouts.";
@@ -397,14 +395,20 @@ const PART_TOOLS: &[&str] = &[
 ];
 
 fn is_part_tool(name: &str) -> bool {
-    [PART_TOOLS, build::PART_TOOLS, guide::PART_TOOLS, inspect::PART_TOOLS, photo::PART_TOOLS, reference::PART_TOOLS, surface::PART_TOOLS, view::PART_TOOLS].iter().any(|l| l.contains(&name))
+    [PART_TOOLS, build::PART_TOOLS, guide::PART_TOOLS, inspect::PART_TOOLS, reference::PART_TOOLS, surface::PART_TOOLS, view::PART_TOOLS].iter().any(|l| l.contains(&name))
 }
+
+/// Tools that pull agents away from the house style (noise, painted
+/// shading, reference colors copied with their lighting): not offered, but
+/// still callable by name for anyone who wants that look.
+const UNLISTED: &[&str] = &["vary_colors", "shade_edges", "paint_from_reference"];
 
 /// The tool list for MCP `tools/list`, with the shared `part` argument.
 pub fn tools() -> Value {
     let mut list = base_tools();
-    let extra = [build::tools(), guide::tools(), inspect::tools(), photo::tools(), reference::tools(), surface::tools(), view::tools()];
+    let extra = [build::tools(), guide::tools(), inspect::tools(), reference::tools(), surface::tools(), view::tools()];
     list.as_array_mut().unwrap().extend(extra.into_iter().flatten());
+    list.as_array_mut().unwrap().retain(|t| !UNLISTED.contains(&t["name"].as_str().unwrap_or_default()));
     for t in list.as_array_mut().into_iter().flatten() {
         if is_part_tool(t["name"].as_str().unwrap_or_default()) {
             t["inputSchema"]["properties"]["part"] = json!({ "type": ["string", "integer"], "description": "Part to work on (name or id); default: the part being edited" });
@@ -772,7 +776,7 @@ fn dispatch(ctx: &mut Ctx, name: &str, args: &Value) -> Result<Vec<Value>> {
     if is_part_tool(name) {
         focus_part(ctx, get(a, "part"))?;
     }
-    for family in [build::dispatch, guide::dispatch, inspect::dispatch, photo::dispatch, reference::dispatch, surface::dispatch, view::dispatch] {
+    for family in [build::dispatch, guide::dispatch, inspect::dispatch, reference::dispatch, surface::dispatch, view::dispatch] {
         if let Some(result) = family(ctx, name, a) {
             return result;
         }

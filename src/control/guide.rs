@@ -33,7 +33,7 @@ or build straight from a depth map: that copies the picture's lighting as speckl
 - First decide what the user wants: the WHOLE SCENE (ground, buildings, props, characters, background) \
 or ONE SUBJECT. A full scene with no instruction means the whole scene: build every object.
 - Scale: if the picture is voxel art, match its block size, one picture block = one voxel. Measure it: \
-analyze_scene reports the block size per object (pixels per block), so a subject that is 880 px tall \
+analyze_image reports the block size per subject (pixels per block), so a subject that is 880 px tall \
 at 7 px per block is about 126 voxels tall. Otherwise pick the house scale (characters 32-48 tall) and \
 size everything else from the main subject.
 - Read before you build: write a short spec of every object: its parts, proportions (as fractions of \
@@ -42,8 +42,8 @@ details that make it recognizable (a skull pauldron, runes on a blade, a gem on 
 turnaround sheet, analyze_image / set_reference / reference_profile give exact silhouette rows to \
 size parts from (get_guide reference).
 - Then build each object as its own part, big forms first, then the designed details, checking with \
-screenshot views quad. For scenes, analyze_scene gives the layout (where each object sits and how big \
-it is relative to the others); build the objects by hand at those places.
+screenshot views quad. For scenes, read the layout off the picture (where each object sits and how big \
+it is relative to the main subject) and build every object by hand at those places.
 - Hidden sides: invent them the way the subject is built (mirror symmetric things, continue materials \
 around) and say what you invented.
 - Judge by eye: render it next to the picture and fix what doesn't look like it. Scores help with \
@@ -195,7 +195,7 @@ keep a character to about 8-16 colors.
 dark face. Separate neighboring materials by value, not by noise.
 - Taking colors from a picture: pick each material's clean mid-tone (not its highlights or shadows, \
 which are the picture's lighting) and use it flat.
-- Do NOT use vary_colors, shade_edges or paint_from_reference / paint_from_image unless the user asks \
+- Do NOT use vary_colors, shade_edges or paint_from_reference unless the user asks \
 for a textured or painted look: they add speckle and baked shading that muddy the model.";
 
 const RENDERING: &str = "\
@@ -230,7 +230,7 @@ const PROMPTS: &[(&str, &str, &str)] = &[
 Call get_guide for topics image and craft first and follow the house style: designed parts, flat colors, \
 hand-placed details. Decide (and say) whether the user wants the whole scene or one subject; a full scene \
 with no instruction means the whole scene.\n\
-1) Measure: analyze_scene (or analyze_image for a turnaround sheet). If it is voxel art, use its block \
+1) Measure: analyze_image. If it is voxel art, use its block \
 size as the scale (one picture block = one voxel).\n\
 2) Spec: list every object with its parts, proportions, flat colors (hex) and recognizable details. \
 new_project and set_palette_colors.\n\

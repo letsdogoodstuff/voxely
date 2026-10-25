@@ -16,7 +16,7 @@ pub(crate) mod presets;
 pub struct State {
     /// Palette slots this session filled (presets, image colors); later
     /// free-slot searches skip them even before voxels use them.
-    pub(crate) reserved: Vec<u8>,
+    reserved: Vec<u8>,
 }
 
 impl State {

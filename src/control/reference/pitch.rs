@@ -4,8 +4,9 @@
 use crate::control::surface::Image;
 
 /// The block size (pixels per voxel) in the masked area of a picture, with
-/// a confidence 0..1; None when the area shows no regular block grid (a
-/// photo, a painting, smooth shading).
+/// a confidence 0..1; None when the area shows no regular spacing. Regular
+/// texture (a lattice, bricks) repeats too, so whether the picture is voxel
+/// art at all is for the caller (the agent looking at it) to judge.
 pub fn voxel_pitch(img: &Image, mask: &dyn Fn(usize, usize) -> bool, bbox: [usize; 4]) -> Option<(f32, f32)> {
     let [x0, y0, x1, y1] = bbox;
     let (w, h) = (x1.saturating_sub(x0) + 1, y1.saturating_sub(y0) + 1);
@@ -124,20 +125,5 @@ mod tests {
         let px = (0..w * h).map(|i| { let (x, y) = (i % w, i / w); [(x + y) as u8, (x * 2 % 256) as u8, (y * 2) as u8, 255] }).collect();
         let img = Image { w, h, px };
         assert!(voxel_pitch(&img, &|_, _| true, [0, 0, w - 1, h - 1]).is_none());
-    }
-}
-
-#[cfg(test)]
-mod probe {
-    #[test]
-    #[ignore]
-    fn probe_user_images() {
-        let dir = std::path::Path::new("/private/tmp/claude-501/-Users-allen-Development-voxely/a4deb36e-b65a-4eb9-91f3-511ede11cae9/images");
-        for (f, boxes) in [("2.png", vec![("face", [470, 200, 600, 300]), ("torso", [400, 330, 700, 560]), ("legs", [380, 600, 700, 880]), ("knight", [300, 60, 720, 930]), ("skull", [720, 340, 930, 580])]), ("3.png", vec![("knight", [560, 40, 1000, 650]), ("face", [680, 200, 800, 320]), ("body", [640, 320, 900, 600])]), ("4.png", vec![("front", [60, 0, 400, 850])])] {
-            let img = crate::control::surface::load_image(&dir.join(f)).unwrap();
-            for (n, b) in boxes {
-                println!("{f} {n}: {:?}", super::voxel_pitch(&img, &|_, _| true, b));
-            }
-        }
     }
 }
