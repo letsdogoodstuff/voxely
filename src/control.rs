@@ -24,6 +24,7 @@ mod build;
 pub mod guide;
 mod import;
 mod inspect;
+mod movie;
 mod reference;
 pub(crate) mod surface;
 mod view;
@@ -271,10 +272,13 @@ fn base_tools() -> Value {
             "projection": { "type": "string", "enum": ["orthographic", "perspective"], "description": "For frame/views (default: each view's own; frame keeps the current projection)" },
             "save_path": { "type": "string", "description": "Also save the PNG here (the whole tiled image with views)" },
         }), &[]),
-        tool("export", "Export the model: gltf (.glb, best for game engines), or MagicaVoxel's formats: obj/ply/mc/cube meshes, xraw/slab/qb/vox volumes, iso/2d/slice sprite images, point clouds.", json!({
-            "format": { "type": "string", "enum": ["gltf", "obj", "ply", "mc", "xraw", "slab", "qb", "vox", "iso", "2d", "slice", "point", "cube"],
+        tool("export", "Export the model: gltf (.glb, best for game engines), MagicaVoxel's formats (obj/ply/mc/cube meshes, xraw/slab/qb/vox volumes, iso/2d/slice sprite images, point clouds), or json (the scene tree, palette, materials and every part's voxels as [x, y, z, color] lists, for scripts and other tools; import_file reads it back). \
+            By default the whole scene goes into one file in world space; each_part writes one file per part in that part's own space (<name>-<part>.<ext>).", json!({
+            "format": { "type": "string", "enum": ["gltf", "obj", "ply", "mc", "xraw", "slab", "qb", "vox", "iso", "2d", "slice", "point", "cube", "json"],
                 "description": "gltf: a .glb for game engines (Godot, Unity, Unreal, Three.js, Bevy) with metal/roughness, emission and glass materials; use a .gltf path for JSON" },
             "path": { "type": "string", "description": "Output file (default: <workspace>/export/<project>.<ext>)" },
+            "each_part": { "type": "boolean", "description": "One file per part, unrotated in its own coordinates (default false)" },
+            "parts": { "type": "array", "items": { "type": ["string", "integer"] }, "description": "With each_part: only these parts (names or ids; a group means every part in it). Default: every visible part" },
         }), &["format"]),
         tool("run_script", "Run a JavaScript program (QuickJS) inside voxely: one call instead of many. Every tool is voxely.<camelCase name>(args) with the same arguments, e.g. voxely.fillBox({from: [0, 0, 0], to: [9, 9, 0], color: \"#88aa44\"}); it returns parsed JSON or text and throws on errors. For bulk edits, v = voxely.getVolume({part}) gives a part's grid in its own coordinates (default: the part being edited): v.size and v.cells (a Uint8Array of palette indices, x fastest, then y, then z) with v.get(x, y, z), v.set(x, y, z, c) and v.forEach(fn); voxely.setVolume(v, {part}) writes it back (new Volume([x, y, z]) starts empty and resizes the part). voxely.color(\"#rrggbb\") gives the nearest palette index. Returns console.log output and the last expression's value. The whole script is one undo step. No file or network access.", json!({
             "source": { "type": "string", "description": "JavaScript source" },
@@ -396,7 +400,7 @@ const PART_TOOLS: &[&str] = &[
 ];
 
 fn is_part_tool(name: &str) -> bool {
-    [PART_TOOLS, build::PART_TOOLS, guide::PART_TOOLS, import::PART_TOOLS, inspect::PART_TOOLS, reference::PART_TOOLS, surface::PART_TOOLS, view::PART_TOOLS].iter().any(|l| l.contains(&name))
+    [PART_TOOLS, build::PART_TOOLS, guide::PART_TOOLS, import::PART_TOOLS, inspect::PART_TOOLS, movie::PART_TOOLS, reference::PART_TOOLS, surface::PART_TOOLS, view::PART_TOOLS].iter().any(|l| l.contains(&name))
 }
 
 /// Tools that pull agents away from the house style (noise, painted
@@ -407,7 +411,7 @@ const UNLISTED: &[&str] = &["vary_colors", "shade_edges", "paint_from_reference"
 /// The tool list for MCP `tools/list`, with the shared `part` argument.
 pub fn tools() -> Value {
     let mut list = base_tools();
-    let extra = [build::tools(), guide::tools(), import::tools(), inspect::tools(), reference::tools(), surface::tools(), view::tools()];
+    let extra = [build::tools(), guide::tools(), import::tools(), inspect::tools(), movie::tools(), reference::tools(), surface::tools(), view::tools()];
     list.as_array_mut().unwrap().extend(extra.into_iter().flatten());
     list.as_array_mut().unwrap().retain(|t| !UNLISTED.contains(&t["name"].as_str().unwrap_or_default()));
     for t in list.as_array_mut().into_iter().flatten() {
@@ -777,7 +781,7 @@ fn dispatch(ctx: &mut Ctx, name: &str, args: &Value) -> Result<Vec<Value>> {
     if is_part_tool(name) {
         focus_part(ctx, get(a, "part"))?;
     }
-    for family in [build::dispatch, guide::dispatch, import::dispatch, inspect::dispatch, reference::dispatch, surface::dispatch, view::dispatch] {
+    for family in [build::dispatch, guide::dispatch, import::dispatch, inspect::dispatch, movie::dispatch, reference::dispatch, surface::dispatch, view::dispatch] {
         if let Some(result) = family(ctx, name, a) {
             return result;
         }
@@ -1900,7 +1904,14 @@ fn dispatch(ctx: &mut Ctx, name: &str, args: &Value) -> Result<Vec<Value>> {
                 std::fs::create_dir_all(dir)?;
             }
             ctx.scene.settings = ctx.r.settings.clone();
-            let files = crate::export::export(format, ctx.scene, &path)?;
+            let each = boolean(a, "each_part").unwrap_or(false);
+            let only = match get(a, "parts").and_then(Value::as_array) {
+                Some(list) if each => list.iter().map(|p| find_part(ctx.scene, Some(p))).collect::<Result<Vec<_>>>()?,
+                Some(_) => bail!("parts goes with each_part: true"),
+                None => Vec::new(),
+            };
+            let space = if each { crate::export::Space::Parts } else { crate::export::Space::World };
+            let files = crate::export::export_with(format, ctx.scene, &path, space, &only)?;
             ctx.ed.export_status = Some(app::export_summary(&files));
             let mut out = vec![text(app::export_summary(&files))];
             // Image formats come back as images too, so the agent can look.

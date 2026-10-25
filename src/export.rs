@@ -24,10 +24,11 @@ use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use glam::{IVec3, Vec3};
 
 use crate::scene::{Scene, Volume};
+use crate::world::World;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Format {
@@ -45,6 +46,18 @@ pub enum Format {
     Cube,
     /// glTF 2.0 for game engines (voxely's own; not in MagicaVoxel).
     Gltf,
+    /// Structured data for scripts (voxely's own; see `export_json`).
+    Json,
+}
+
+/// Which coordinates an export uses.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum Space {
+    /// The scene as placed (flattened for formats that hold one model).
+    #[default]
+    World,
+    /// One file per part, in the part's own unrotated voxel space.
+    Parts,
 }
 
 impl Format {
@@ -79,6 +92,7 @@ impl Format {
             Format::Point => "point",
             Format::Cube => "cube",
             Format::Gltf => "gltf",
+            Format::Json => "json",
         }
     }
 
@@ -93,6 +107,7 @@ impl Format {
             Format::Qb => "qb",
             Format::Iso | Format::TwoD | Format::Slice => "png",
             Format::Gltf => "glb",
+            Format::Json => "json",
         }
     }
 
@@ -112,6 +127,7 @@ impl Format {
             Format::Point => "point : Export point clouds",
             Format::Cube => "cube : Export cubes",
             Format::Gltf => "glTF : Export for game engines (Godot, Unity, Unreal, Three.js, Bevy); .glb, or .gltf if the file name ends in .gltf",
+            Format::Json => "json : Export palette, materials, scene tree and every part's voxels as JSON for scripts",
         }
     }
 
@@ -124,13 +140,115 @@ impl Format {
         if s == "gltf" || s == "glb" {
             return Some(Format::Gltf);
         }
+        if s == "json" {
+            return Some(Format::Json);
+        }
         Format::ALL.into_iter().find(|f| f.name() == s)
     }
 }
 
 /// Write `scene` in `format` to `path` (extension is replaced by the
 /// format's). Returns every file written (e.g. obj+mtl+png).
+#[cfg(test)]
 pub fn export(format: Format, scene: &Scene, path: &Path) -> Result<Vec<PathBuf>> {
+    export_with(format, scene, path, Space::World, &[])
+}
+
+/// `export`, or with `Space::Parts` one file per part named
+/// `<stem>-<part name>.<ext>` next to `path`, each in the part's own
+/// coordinates. `only` picks parts by node id (a group means every part
+/// under it); empty means every visible part. World exports take no
+/// `only`.
+pub fn export_with(format: Format, scene: &Scene, path: &Path, space: Space, only: &[usize]) -> Result<Vec<PathBuf>> {
+    match space {
+        Space::World => {
+            ensure!(only.is_empty(), "picking parts needs a per-part export");
+            export_world(format, scene, path)
+        }
+        Space::Parts => {
+            let world = scene.synced_world();
+            let ids = pick_parts(&world, only)?;
+            ensure!(!ids.is_empty(), "no parts to export");
+            let dir = path.parent().unwrap_or(Path::new(""));
+            let stem = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "model".into());
+            let ext = path.extension().map(|e| e.to_string_lossy().into_owned()).unwrap_or_else(|| format.extension().into());
+            let labels: Vec<String> = ids.iter().map(|&id| world.label(id)).collect();
+            let mut files = Vec::new();
+            for (&id, name) in ids.iter().zip(file_names(&labels)) {
+                let part = part_scene(scene, &world, id).context("not a part")?;
+                files.extend(export_world(format, &part, &dir.join(format!("{stem}-{name}.{ext}")))?);
+            }
+            Ok(files)
+        }
+    }
+}
+
+/// Model ids for `only` (models, or groups meaning the models under them),
+/// in tree order without repeats; every visible model when empty.
+pub fn pick_parts(world: &World, only: &[usize]) -> Result<Vec<usize>> {
+    if only.is_empty() {
+        return Ok(world.models().into_iter().filter(|&m| world.visible(m)).collect());
+    }
+    let mut want = std::collections::HashSet::new();
+    for &id in only {
+        let n = world.node(id).with_context(|| format!("no node {id}"))?;
+        if n.is_group() {
+            world.visit(id, &mut |m, n| {
+                if !n.is_group() {
+                    want.insert(m);
+                }
+            });
+        } else {
+            want.insert(id);
+        }
+    }
+    Ok(world.models().into_iter().filter(|m| want.contains(m)).collect())
+}
+
+/// File-system-safe names for `labels` (letters, digits, `-` and `_`),
+/// unique ignoring case.
+pub fn file_names(labels: &[String]) -> Vec<String> {
+    let mut seen = std::collections::HashSet::new();
+    labels
+        .iter()
+        .map(|l| {
+            let mut s = String::new();
+            for c in l.trim().chars() {
+                let c = if c.is_alphanumeric() || c == '-' || c == '_' { c } else { '_' };
+                if !(c == '_' && s.ends_with('_')) {
+                    s.push(c);
+                }
+            }
+            let s: String = s.trim_matches(|c| c == '_' || c == '-').chars().take(64).collect();
+            let base = if s.is_empty() { "part".to_string() } else { s };
+            let mut name = base.clone();
+            let mut k = 2;
+            while !seen.insert(name.to_lowercase()) {
+                name = format!("{base}-{k}");
+                k += 1;
+            }
+            name
+        })
+        .collect()
+}
+
+/// A scene of part `id` alone, unrotated at the origin, with `scene`'s
+/// palette, materials and render settings.
+fn part_scene(scene: &Scene, world: &World, id: usize) -> Option<Scene> {
+    let v = world.node(id)?.volume()?.clone();
+    let mut w = World::single(v);
+    let m = w.models()[0];
+    w.node_mut(m)?.name = world.label(id);
+    let mut s = Scene::from_world(w, scene.palette.clone());
+    s.materials = scene.materials.clone();
+    s.notes = scene.notes.clone();
+    s.render_dicts = scene.render_dicts.clone();
+    s.settings = scene.settings.clone();
+    s.rebuild_lights();
+    Some(s)
+}
+
+fn export_world(format: Format, scene: &Scene, path: &Path) -> Result<Vec<PathBuf>> {
     // glTF keeps a `.gltf` name (JSON) and otherwise writes `.glb`.
     let keep = format == Format::Gltf && path.extension().is_some_and(|e| e.eq_ignore_ascii_case("gltf"));
     let path = if keep { path.to_path_buf() } else { path.with_extension(format.extension()) };
@@ -158,6 +276,7 @@ pub fn export(format: Format, scene: &Scene, path: &Path) -> Result<Vec<PathBuf>
         Format::Point => write_file(&path, points(v, pal).as_bytes())?,
         Format::Cube => write_file(&path, cubes(v, pal).as_bytes())?,
         Format::Gltf => crate::gltf::write(scene, &path)?,
+        Format::Json => crate::export_json::write(scene, &path)?,
     }
     Ok(files)
 }
@@ -852,7 +971,7 @@ fn slices(v: &Volume, pal: &[[u8; 4]]) -> Image {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// 3x3x3: a 2x2x1 base of color 1, a column of color 2 rising from its
@@ -1085,6 +1204,107 @@ mod tests {
         assert_eq!(size(Format::TwoD), (x * 16, z * 16));
         assert_eq!(size(Format::Slice), (z * (x + 1) - 1, y));
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Parts "a" (2x1x1, colors 1 and 2, turned a quarter about z) and "b"
+    /// (1x2x3, color 3) in group "g", plus a hidden part "a" (color 4).
+    pub(crate) fn parts_scene() -> (Scene, [usize; 4]) {
+        use crate::world::{ROOT, Rot};
+        let mut w = World::empty();
+        let mut a = Volume::new(IVec3::new(2, 1, 1));
+        a.set(IVec3::ZERO, 1);
+        a.set(IVec3::X, 2);
+        let mut b = Volume::new(IVec3::new(1, 2, 3));
+        b.set(IVec3::new(0, 1, 2), 3);
+        b.set(IVec3::ZERO, 3);
+        let mut h = Volume::new(IVec3::ONE);
+        h.set(IVec3::ZERO, 4);
+        let ia = w.add_model(ROOT, "a", a, IVec3::new(5, 1, 0));
+        let ib = w.add_model(ROOT, "b", b, IVec3::new(0, 0, 1));
+        let g = w.group(&[ia, ib]).unwrap();
+        w.node_mut(g).unwrap().name = "g".into();
+        w.reorient(ia, Rot::turn(2, 1));
+        let ih = w.add_model(ROOT, "a", h, IVec3::new(-3, 0, 0));
+        w.node_mut(ih).unwrap().hidden = true;
+        let mut s = Scene::from_world(w, crate::vox::default_palette());
+        for (i, c) in [[200, 30, 30, 255], [30, 200, 30, 255], [30, 30, 200, 255], [9, 9, 9, 255]].into_iter().enumerate() {
+            s.palette[i + 1] = c;
+        }
+        (s, [ia, ib, g, ih])
+    }
+
+    #[test]
+    fn parts_export_one_file_per_part_in_local_space() {
+        let (s, [_, _, g, ih]) = parts_scene();
+        let dir = tmp().join("parts");
+        let files = export_with(Format::Xraw, &s, &dir.join("m.xraw"), Space::Parts, &[]).unwrap();
+        let names: Vec<String> = files.iter().map(|p| p.file_name().unwrap().to_string_lossy().into_owned()).collect();
+        assert_eq!(names, ["m-a.xraw", "m-b.xraw"], "hidden parts are left out");
+        let size = |p: &Path| {
+            let b = std::fs::read(p).unwrap();
+            (0..3).map(|i| i32::from_le_bytes(b[8 + i * 4..12 + i * 4].try_into().unwrap())).collect::<Vec<_>>()
+        };
+        // "a" is turned in the world but written unrotated.
+        assert_eq!(size(&files[0]), [2, 1, 1]);
+        assert_eq!(size(&files[1]), [1, 2, 3]);
+
+        // Picking: a group means its parts; an explicit hidden part is kept
+        // and named apart from the other "a".
+        let files = export_with(Format::Vox, &s, &dir.join("p.vox"), Space::Parts, &[ih, g]).unwrap();
+        let names: Vec<String> = files.iter().map(|p| p.file_name().unwrap().to_string_lossy().into_owned()).collect();
+        assert_eq!(names, ["p-a.vox", "p-b.vox", "p-a-2.vox"]);
+        let back = Scene::from_vox(&crate::vox::VoxFile::load(&files[0]).unwrap()).unwrap();
+        assert_eq!(back.world.models().len(), 1);
+        assert_eq!(back.volume.dims, IVec3::new(2, 1, 1));
+        assert_eq!(back.palette[2], s.palette[2]);
+
+        let files = export_with(Format::Obj, &s, &dir.join("o"), Space::Parts, &[ih]).unwrap();
+        assert_eq!(files.len(), 3);
+        assert!(files[0].ends_with("o-a.obj"));
+        assert!(export_with(Format::Obj, &s, &dir.join("o"), Space::Parts, &[999]).is_err());
+        assert!(export_with(Format::Obj, &s, &dir.join("o"), Space::World, &[ih]).is_err());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn parts_export_glb_and_json() {
+        let (s, _) = parts_scene();
+        let dir = tmp().join("parts-gl");
+        let files = export_with(Format::Gltf, &s, &dir.join("m.glb"), Space::Parts, &[]).unwrap();
+        assert_eq!(files.len(), 2);
+        assert!(files.iter().all(|p| std::fs::read(p).unwrap().starts_with(b"glTF")));
+        let files = export_with(Format::Json, &s, &dir.join("m"), Space::Parts, &[]).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&files[0]).unwrap()).unwrap();
+        assert_eq!(v["models"].as_array().unwrap().len(), 1);
+        assert_eq!(v["models"][0]["position"], serde_json::json!([0, 0, 0]));
+        assert_eq!(v["models"][0]["size"], serde_json::json!([2, 1, 1]));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn edited_part_exports_its_latest_voxels() {
+        let (mut s, [ia, ..]) = parts_scene();
+        assert!(s.edit(ia));
+        s.volume.cells.fill(0);
+        let files = export_with(Format::Json, &s, &tmp().join("edit/e.json"), Space::Parts, &[ia]).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&files[0]).unwrap()).unwrap();
+        assert_eq!(v["models"][0]["voxels"], serde_json::json!([]));
+        std::fs::remove_dir_all(tmp().join("edit")).ok();
+    }
+
+    #[test]
+    fn part_file_names_are_safe_and_unique() {
+        let l = |v: &[&str]| file_names(&v.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+        assert_eq!(l(&["arm", "Arm", "arm", "arm-2"]), ["arm", "Arm-2", "arm-3", "arm-2-2"]);
+        assert_eq!(l(&["a/b\\c:d", "  ..  ", "x.y z", "über"]), ["a_b_c_d", "part", "x_y_z", "über"]);
+        assert_eq!(l(&[&"n".repeat(100)])[0].len(), 64);
+    }
+
+    #[test]
+    fn json_name() {
+        assert_eq!(Format::from_name("JSON"), Some(Format::Json));
+        assert!(Format::Json.hint().starts_with("json"));
+        assert!(!Format::ALL.contains(&Format::Json));
     }
 
     /// Writes iso/2d/slice of the knight for eyeballing:

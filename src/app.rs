@@ -56,6 +56,12 @@ pub struct EditState {
     pub image: ui::ImageSettings,
     /// Result of the last export or import, shown under the Export buttons.
     pub export_status: Option<String>,
+    /// Export each part to its own file, in its own space.
+    pub export_parts: bool,
+    pub movie: crate::movie::MovieSettings,
+    pub movie_job: Option<crate::movie::Job>,
+    /// How the last movie went, shown in the Movie box.
+    pub movie_status: Option<String>,
     /// MCP agent control of this window.
     pub agent: crate::agents::AgentState,
     pub prefs: crate::prefs::Prefs,
@@ -117,6 +123,10 @@ impl EditState {
             material_clipboard: None,
             image: ui::ImageSettings::default(),
             export_status: None,
+            export_parts: false,
+            movie: Default::default(),
+            movie_job: None,
+            movie_status: None,
             agent: crate::agents::AgentState::default(),
             prefs: crate::prefs::Prefs::default(),
             prefs_open: false,
@@ -328,7 +338,7 @@ pub fn default_save_path(source: Option<&Path>) -> PathBuf {
 pub fn export_file_name(project: &str, format: crate::export::Format) -> String {
     use crate::export::Format;
     match format {
-        Format::Obj | Format::Xraw | Format::Qb | Format::Vox | Format::Ply => format!("{project}.{}", format.extension()),
+        Format::Obj | Format::Xraw | Format::Qb | Format::Vox | Format::Ply | Format::Json => format!("{project}.{}", format.extension()),
         _ => format!("{project}-{}.{}", format.name(), format.extension()),
     }
 }
@@ -1122,7 +1132,9 @@ pub fn run_command(cmd: Command, r: &mut Renderer, scene: &mut Scene, ed: &mut E
                 .set_file_name(export_file_name(&ed.name(), format));
             if let Some(path) = dialog.save_file() {
                 scene.settings = r.settings.clone();
-                ed.export_status = Some(match crate::export::export(format, scene, &path) {
+                let space = if ed.export_parts { crate::export::Space::Parts } else { crate::export::Space::World };
+                let only = if ed.export_parts && scene.editing().is_none() { scene.picked.clone() } else { Vec::new() };
+                ed.export_status = Some(match crate::export::export_with(format, scene, &path, space, &only) {
                     Ok(files) => export_summary(&files),
                     Err(e) => format!("{} export failed: {e:#}", format.name()),
                 });
@@ -1133,6 +1145,26 @@ pub fn run_command(cmd: Command, r: &mut Renderer, scene: &mut Scene, ed: &mut E
         Command::RenderImage => {
             ed.export_status = Some(render_final(r, scene, ed.image, &ed.name()));
             eprintln!("{}", ed.export_status.as_deref().unwrap_or_default());
+            false
+        }
+        Command::Movie(ui::MovieCmd::Start) => {
+            if ed.movie_job.is_none() {
+                let path = crate::movie::movie_path(&workspace_dir().join("export"), &ed.name(), &ed.movie);
+                match crate::movie::Job::start(r, scene, &ed.movie, (ed.image.width, ed.image.height), path) {
+                    Ok(job) => {
+                        ed.movie_job = Some(job);
+                        ed.movie_status = None;
+                    }
+                    Err(e) => ed.movie_status = Some(format!("{e:#}")),
+                }
+            }
+            false
+        }
+        Command::Movie(ui::MovieCmd::Cancel) => {
+            if let Some(job) = ed.movie_job.take() {
+                job.cancel();
+                ed.movie_status = Some("Movie cancelled".into());
+            }
             false
         }
         Command::PatternFromSelection => {
@@ -1290,6 +1322,27 @@ fn draw_gizmo(p: &egui::Painter, r: &Renderer, ppp: f32) {
     }
 }
 
+/// Render a little more of the movie, if one is being made.
+fn step_movie(ed: &mut EditState) {
+    let Some(job) = ed.movie_job.as_mut() else { return };
+    let done = match job.step(std::time::Duration::from_millis(40)) {
+        Ok(false) => return,
+        Ok(true) => ed.movie_job.take().map(|j| j.finish()),
+        Err(e) => Some(Err(e)),
+    };
+    ed.movie_status = Some(match done {
+        Some(Ok(made)) => made.summary(),
+        Some(Err(e)) => {
+            if let Some(job) = ed.movie_job.take() {
+                job.cancel();
+            }
+            format!("Movie failed: {e:#}")
+        }
+        None => return,
+    });
+    eprintln!("{}", ed.movie_status.as_deref().unwrap_or_default());
+}
+
 /// Fit the renderer to the area between the panels (in points).
 pub fn fit_viewport(r: &mut Renderer, rect: egui::Rect, ppp: f32, window: (u32, u32)) {
     let x = (rect.min.x * ppp).round().clamp(0.0, window.0 as f32 - 1.0) as u32;
@@ -1366,7 +1419,7 @@ pub fn build_ui(
             let current = ed.source.clone().unwrap_or_default();
             let pattern = ed.editor.pattern.as_ref().map(|p| p.name.clone());
             ed.rescan_if_stale();
-            ui::project_panel(ui, &mut ed.project_tab, &ed.projects, &ed.samples, &current, pattern.as_deref(), &mut ed.shaders, ed.export_status.as_deref(), cmds);
+            ui::project_panel(ui, &mut ed.project_tab, &ed.projects, &ed.samples, &current, pattern.as_deref(), &mut ed.shaders, ed.export_status.as_deref(), &mut ed.export_parts, cmds);
         });
         if r.modeling {
             let editing = scene.editing().is_some();
@@ -1388,7 +1441,17 @@ pub fn build_ui(
             // left, Matter / Camera / Image on the right.
             egui::Panel::left("light").default_size(250.0).max_size(320.0).show(ui, |ui| ui::light_panel(ui, &mut ed.light_tab, &mut r.settings, panel));
             egui::Panel::right("matter").default_size(250.0).max_size(320.0).show(ui, |ui| {
-                let state = ui::MatterState { tab: &mut ed.matter_tab, clipboard: &mut ed.material_clipboard, image: &mut ed.image, spp, size };
+                let movie_progress = ed.movie_job.as_ref().map(|j| (j.progress(), j.total));
+                let state = ui::MatterState {
+                    tab: &mut ed.matter_tab,
+                    clipboard: &mut ed.material_clipboard,
+                    image: &mut ed.image,
+                    spp,
+                    size,
+                    movie: &mut ed.movie,
+                    movie_progress,
+                    movie_status: ed.movie_status.as_deref(),
+                };
                 let a = ui::matter_panel(ui, &mut r.settings, &ed.editor, scene, state, cmds);
                 edit.materials_changed |= a.materials_changed;
             });
@@ -1420,7 +1483,9 @@ pub fn build_ui(
         m.reference_plane = ed.backdrop.plane(scene.volume.dims, scene.origin);
     }
     confirm_delete(ui.ctx(), ed, cmds);
-    actions.viewport = Some(ui.available_rect_before_wrap());
+    step_movie(ed);
+    let view = ui.available_rect_before_wrap();
+    actions.viewport = Some(if ed.image.frame && !r.modeling { ui::image_frame(view, &ed.image) } else { view });
     draw_overlay(&ui.ctx().layer_painter(egui::LayerId::background()), r, scene, ed, ppp);
 
     if r.settings != before {
@@ -2167,7 +2232,7 @@ impl App {
             format!("voxely — {name} — Render — {} spp", g.renderer.frame)
         };
         g.window.set_title(&title);
-        if converging || self.edit.timeline.playing {
+        if converging || self.edit.timeline.playing || self.edit.movie_job.is_some() {
             g.window.request_redraw();
         }
     }

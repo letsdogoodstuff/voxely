@@ -810,6 +810,17 @@ impl Renderer {
         (self.targets.width, self.targets.height)
     }
 
+    /// Add `samples` to the accumulation, for rendering a bit at a time
+    /// (`read_pixels` then gives the image).
+    pub fn accumulate(&mut self, samples: u32) {
+        self.trace(samples);
+    }
+
+    /// The modeler's color format, when there is a modeler.
+    pub fn modeler_format(&self) -> Option<wgpu::TextureFormat> {
+        self.modeler_format
+    }
+
     /// Submit `samples` path-tracing passes.
     fn trace(&mut self, samples: u32) {
         self.update_env();

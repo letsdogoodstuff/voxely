@@ -76,6 +76,7 @@ pub enum Command {
     ResetMaterial,
     /// Render the final image at the Image size and save it.
     RenderImage,
+    Movie(MovieCmd),
     /// Scale / Shear / Rotate / Repeat with MagicaVoxel's "axes values"
     /// text, e.g. "xyz 2".
     Transform(TransformKind, String),
@@ -291,12 +292,25 @@ pub struct ImageSettings {
     pub width: u32,
     pub height: u32,
     pub spp: u32,
+    /// Keep width : height when either is changed.
+    pub lock: bool,
+    /// Show the render view in the image's shape, so what you see is what
+    /// gets rendered.
+    pub frame: bool,
 }
 
 impl Default for ImageSettings {
     fn default() -> Self {
-        ImageSettings { width: 1280, height: 720, spp: 256 }
+        ImageSettings { width: 1280, height: 720, spp: 256, lock: false, frame: false }
     }
+}
+
+/// The largest part of `rect` with the image's shape, centered.
+pub fn image_frame(rect: egui::Rect, image: &ImageSettings) -> egui::Rect {
+    let aspect = image.width.max(1) as f32 / image.height.max(1) as f32;
+    let (w, h) = (rect.width(), rect.height());
+    let size = if w / h.max(1.0) > aspect { egui::vec2(h * aspect, h) } else { egui::vec2(w, w / aspect) };
+    egui::Rect::from_center_size(rect.center(), size)
 }
 
 /// Left render column: lighting, sampling and display settings.
@@ -405,6 +419,10 @@ pub struct MatterState<'a> {
     pub image: &'a mut ImageSettings,
     pub spp: u32,
     pub size: (u32, u32),
+    pub movie: &'a mut crate::movie::MovieSettings,
+    /// The movie being rendered: done, frames.
+    pub movie_progress: Option<(f32, u32)>,
+    pub movie_status: Option<&'a str>,
 }
 
 /// Right render column: material of the selected color, camera and image.
@@ -482,9 +500,17 @@ pub fn matter_panel(ui: &mut Ui, s: &mut RenderSettings, e: &Editor, scene: &mut
                 }
                 ui.horizontal(|ui| {
                     ui.label("Size");
-                    ui.add(egui::DragValue::new(&mut m.image.width).range(1..=12000)).on_hover_text("Image width [1 - 12000]");
-                    ui.add(egui::DragValue::new(&mut m.image.height).range(1..=12000)).on_hover_text("Image height [1 - 12000]");
+                    let (w0, h0) = (m.image.width, m.image.height);
+                    let w = ui.add(egui::DragValue::new(&mut m.image.width).range(1..=12000)).on_hover_text("Image width [1 - 12000]");
+                    let h = ui.add(egui::DragValue::new(&mut m.image.height).range(1..=12000)).on_hover_text("Image height [1 - 12000]");
+                    if m.image.lock && w.changed() {
+                        m.image.height = ((m.image.width as f64 * h0 as f64 / w0.max(1) as f64).round() as u32).clamp(1, 12000);
+                    } else if m.image.lock && h.changed() {
+                        m.image.width = ((m.image.height as f64 * w0 as f64 / h0.max(1) as f64).round() as u32).clamp(1, 12000);
+                    }
+                    ui.toggle_value(&mut m.image.lock, "Lock").on_hover_text("Keep the ratio of width to height");
                 });
+                ui.checkbox(&mut m.image.frame, "Frame view to image").on_hover_text("Show the render view in the image's shape, so the render matches what you see");
                 ui.horizontal(|ui| {
                     ui.label("Samples");
                     ui.add(egui::DragValue::new(&mut m.image.spp).range(1..=65536));
@@ -494,9 +520,71 @@ pub fn matter_panel(ui: &mut Ui, s: &mut RenderSettings, e: &Editor, scene: &mut
                     command(ui, cmds, "Snapshot", "Save the view as it is [6]", Command::Snapshot);
                 });
             });
+            CollapsingHeader::new("Movie").default_open(true).show(ui, |ui| movie_settings(ui, m.movie, scene.world.anim.frames, m.movie_progress, m.movie_status, cmds));
         }
     });
     a
+}
+
+/// The Movie box: a turntable or the animation, rendered to a file.
+fn movie_settings(ui: &mut Ui, s: &mut crate::movie::MovieSettings, anim_frames: u32, progress: Option<(f32, u32)>, status: Option<&str>, cmds: &mut Vec<Command>) {
+    use crate::movie::{Look, Motion, Output};
+    if let Some((done, total)) = progress {
+        ui.add(egui::ProgressBar::new(done).text(format!("Frame {} of {total}", ((done * total as f32) as u32 + 1).min(total))));
+        command(ui, cmds, "Cancel", "Stop and delete the unfinished movie", Command::Movie(MovieCmd::Cancel));
+        return;
+    }
+    ui.horizontal(|ui| {
+        ui.selectable_value(&mut s.motion, Motion::Turntable, "Turntable").on_hover_text("The camera goes around its target");
+        ui.add_enabled_ui(anim_frames > 1, |ui| {
+            ui.selectable_value(&mut s.motion, Motion::Animation, "Animation").on_hover_text("The timeline played through").on_disabled_hover_text("Needs more than one frame in the timeline");
+            ui.selectable_value(&mut s.motion, Motion::Both, "Both").on_hover_text("The animation loops while the camera goes around").on_disabled_hover_text("Needs more than one frame in the timeline");
+        });
+    });
+    if anim_frames < 2 {
+        s.motion = Motion::Turntable;
+    }
+    if s.motion != Motion::Animation {
+        ui.horizontal(|ui| {
+            ui.label("Frames");
+            ui.add(egui::DragValue::new(&mut s.frames).range(2..=2000)).on_hover_text("Frames for one pass around");
+            ui.label("Turns");
+            ui.add(egui::DragValue::new(&mut s.turns).range(-10.0..=10.0).speed(0.05).fixed_decimals(2)).on_hover_text("Times around; negative goes clockwise");
+        });
+        if s.motion == Motion::Turntable {
+            ui.horizontal(|ui| {
+                ui.label("FPS");
+                ui.add(egui::DragValue::new(&mut s.fps).range(1.0..=120.0).speed(0.5));
+            });
+        }
+    }
+    ui.horizontal(|ui| {
+        ui.selectable_value(&mut s.look, Look::Render, "Render").on_hover_text("Path traced with these settings");
+        ui.selectable_value(&mut s.look, Look::Model, "Model").on_hover_text("The modeler's view: fast");
+        if s.look == Look::Render {
+            ui.label("Samples");
+            ui.add(egui::DragValue::new(&mut s.spp).range(1..=4096)).on_hover_text("Per pixel, per frame");
+        }
+    });
+    let mp4 = crate::movie::ffmpeg().is_some();
+    ui.horizontal(|ui| {
+        ui.selectable_value(&mut s.output, Output::Gif, "GIF").on_hover_text("A looping GIF");
+        ui.selectable_value(&mut s.output, Output::Frames, "PNGs").on_hover_text("A folder of numbered frames");
+        ui.add_enabled_ui(mp4, |ui| {
+            ui.selectable_value(&mut s.output, Output::Mp4, "MP4").on_hover_text("H.264 video through ffmpeg").on_disabled_hover_text("Needs ffmpeg (brew install ffmpeg)");
+        });
+    });
+    command(ui, cmds, "Render movie", "Render at the Image size to export/", Command::Movie(MovieCmd::Start));
+    if let Some(status) = status {
+        ui.add(egui::Label::new(egui::RichText::new(status).weak().small()).wrap());
+    }
+}
+
+/// Movie rendering, from the Movie box.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MovieCmd {
+    Start,
+    Cancel,
 }
 
 // ------------------------------------------------------------ editor panel
@@ -1272,6 +1360,7 @@ pub fn project_panel(
     pattern: Option<&str>,
     shaders: &mut ShaderState,
     export_status: Option<&str>,
+    export_parts: &mut bool,
     cmds: &mut Vec<Command>,
 ) {
     heading(ui, "Project");
@@ -1296,6 +1385,13 @@ pub fn project_panel(
                         ui.end_row();
                     }
                 }
+            });
+            ui.horizontal(|ui| {
+                let json = crate::export::Format::Json;
+                if ui.add_sized([w, 20.0], egui::Button::new("json")).on_hover_text(json.hint()).clicked() {
+                    cmds.push(Command::Export(json));
+                }
+                ui.checkbox(export_parts, "Each part").on_hover_text("One file per part, in the part's own space (the picked parts in World mode, otherwise all)");
             });
             if let Some(status) = export_status {
                 ui.add(egui::Label::new(egui::RichText::new(status).weak().small()).wrap());
@@ -1418,4 +1514,19 @@ pub fn view_bar(ui: &mut Ui, dims: IVec3, canvas: &mut IVec3, part: Option<&str>
             command(ui, cmds, "Ref", "A reference picture to model over", Command::ToggleReference);
         });
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn image_frame_keeps_the_image_shape() {
+        let image = ImageSettings { width: 1600, height: 900, ..Default::default() };
+        let r = image_frame(egui::Rect::from_min_size(egui::pos2(10.0, 20.0), egui::vec2(800.0, 800.0)), &image);
+        assert!((r.width() - 800.0).abs() < 1e-3 && (r.height() - 450.0).abs() < 1e-3);
+        assert_eq!(r.center(), egui::pos2(410.0, 420.0));
+        let tall = image_frame(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(2000.0, 450.0)), &image);
+        assert!((tall.width() - 800.0).abs() < 1e-3 && (tall.height() - 450.0).abs() < 1e-3);
+    }
 }

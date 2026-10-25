@@ -122,8 +122,8 @@ their pinned scale. Agents' screenshots leave it out.
 | Color | `get_palette`, `set_palette_colors`, `load_palette`, `list_palette_presets`, `apply_palette_preset` (PICO-8, DawnBringer, Endesga …), `set_material` (metal, glass, emit, …) |
 | Selection | `select`, `move_selection` |
 | History | `undo`, `redo` |
-| Viewing | `set_camera`, `screenshot` (fast modeler image; `views: "quad"` for front/side/top/3-4 with rulers and gizmo, `highlight_last_edit`), `set_render_settings`, `render` (path traced), `set_view_mode` |
-| Export | `export`: **gltf** (`.glb` for game engines), plus MagicaVoxel's formats: obj, ply, mc, cube (meshes), xraw, slab, qb, vox (volumes), iso, 2d, slice (sprite images), point (point cloud) |
+| Viewing | `set_camera`, `screenshot` (fast modeler image; `views: "quad"` for front/side/top/3-4 with rulers and gizmo, `highlight_last_edit`), `set_render_settings`, `render` (path traced), `render_movie` (turntable / animation to GIF, PNG frames or MP4), `set_view_mode` |
+| Export | `export`: **gltf** (`.glb` for game engines), **json** (structured data), plus MagicaVoxel's formats: obj, ply, mc, cube (meshes), xraw, slab, qb, vox (volumes), iso, 2d, slice (sprite images), point (point cloud); `each_part` for one file per part in its own space |
 | Scripting | `run_script`: a JavaScript program instead of many tool calls (see [Scripting](#scripting)) |
 
 Conventions:
@@ -240,6 +240,36 @@ voxely script --types > voxely.d.ts    # TypeScript declarations for editor auto
 - **Agents:** the `run_script` MCP tool runs a script in one call (`source` or `path`, plus `args`).
 - **Several windows:** the newest window takes the control socket. Set `VOXELY_SOCKET` to a path for
   a window and for the `voxely script` / `voxely mcp` that should drive it, to keep them apart.
+
+## Rendering images and movies
+
+The render view's **Image** box sets the size (**Lock** keeps the ratio) and samples for
+**Render**, which saves a path-traced PNG to `<workspace>/export`. **Frame view to image** shows the
+render view in the image's shape, so the render matches what you see.
+
+The **Movie** box renders a movie at the Image size, from the current camera:
+
+- **Turntable**: the camera goes around its target (frames, turns, fps; negative turns go clockwise).
+- **Animation**: the timeline played through once, at its own fps.
+- **Both**: the animation loops while the camera goes around.
+- **Render** (path traced, samples per frame) or **Model** (the modeler's view, much faster).
+- **GIF** (looping), **PNGs** (a folder of numbered frames) or **MP4** (H.264; needs `ffmpeg`).
+
+It renders from a copy of the scene in the background of the window, with a progress bar and
+**Cancel**, so you can keep working. Agents use `render_movie`.
+
+## Export options
+
+Every format exports the whole scene into one file in world space by default. **Each part**
+(under the Export buttons, or `each_part` on the `export` tool) writes one file per part instead,
+named `<file>-<part>.<ext>`, unrotated in the part's own coordinates: the picked parts in World
+mode, otherwise every visible part.
+
+**json** writes the scene as structured data for scripts and other tools: the palette
+(`"#rrggbbaa"` by index), non-default materials, the scene tree (groups and parts with names,
+transforms, world positions and sizes, pivots, sockets, keys) and each part's voxels as
+`[x, y, z, color]` in its own coordinates, plus the animation settings. `import_file` (and the
+Import window) read it back. The full schema is at the top of `src/export_json.rs`.
 
 ## glTF export
 
