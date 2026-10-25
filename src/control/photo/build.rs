@@ -39,7 +39,7 @@ pub fn tools() -> Vec<Value> {
         DESCRIPTION,
         json!({
             "path": { "type": "string", "description": "Picture file (PNG/JPEG); default: the photo already loaded by analyze_scene or the last build" },
-            "size": { "type": "integer", "description": "Voxels across the scene's widest horizontal extent, max 512. Default 128, raised (up to 320) until the main object is about 80 voxels tall. Larger = more detail everywhere" },
+            "size": { "type": "integer", "description": "Voxels across the scene's widest horizontal extent, max 512. Default 128, raised (up to 480) until the main object is about 80 voxels tall. Larger = more detail everywhere" },
             "regions": { "type": "array", "items": region, "description": "Regions to build (default: every region except sky)" },
             "polygons": { "type": "array", "description": "Standalone region outlines (replace any analysis): [{name, kind: object|ground|backdrop|sky, points: [[x, y], ...]}] in picture pixels (or 0..1 fractions). Draw big areas first (ground, walls), then things in front (the character) — later polygons win", "items": { "type": "object" } },
             "rest": { "type": "string", "enum": ["backdrop", "object", "ground", "sky", "none"], "description": "With polygons: what pixels no polygon covers become (default backdrop, built as region `rest`; sky or none = not built)" },
@@ -739,6 +739,63 @@ fn finish_ground(g: &mut Grid, hidden: &dyn Fn(IVec3) -> Option<Cover>) -> usize
     added
 }
 
+/// Each ground part completes its floor only inside its own box, so floor
+/// hidden behind objects between ground regions (behind a character
+/// standing on two floor regions) is missing. One heightmap over every
+/// ground part, interpolated across gaps that something nearer hides
+/// (`hidden` takes a world point), filled down to z = 0 as its own part.
+fn complete_floor(parts: &[BuiltPart], hidden: &dyn Fn(Vec3) -> bool) -> Option<BuiltPart> {
+    let ground: Vec<&BuiltPart> = parts.iter().filter(|p| p.fill == Fill::Ground).collect();
+    if ground.len() < 2 {
+        return None;
+    }
+    let lo = ground.iter().map(|p| p.origin).reduce(IVec3::min)?;
+    let hi = ground.iter().map(|p| p.origin + p.volume.dims).reduce(IVec3::max)?;
+    let (nx, ny) = ((hi.x - lo.x) as usize, (hi.y - lo.y) as usize);
+    let mut known: Vec<Option<(f32, u8)>> = vec![None; nx * ny];
+    for p in &ground {
+        let d = p.volume.dims;
+        for y in 0..d.y {
+            for x in 0..d.x {
+                let Some(z) = (0..d.z).rev().find(|&z| p.volume.get(IVec3::new(x, y, z)) != 0) else { continue };
+                let wz = (p.origin.z + z) as f32;
+                let k = (p.origin.y + y - lo.y) as usize * nx + (p.origin.x + x - lo.x) as usize;
+                if known[k].is_none_or(|(kz, _)| wz > kz) {
+                    known[k] = Some((wz, p.volume.get(IVec3::new(x, y, z))));
+                }
+            }
+        }
+    }
+    let mut tally = [0usize; 256];
+    for k in known.iter().flatten() {
+        tally[k.1 as usize] += 1;
+    }
+    let body = (1..256).max_by_key(|&c| tally[c]).unwrap_or(1) as u8;
+    let fills: Vec<(usize, i32)> = fill_gaps(&known, nx, ny)
+        .into_iter()
+        .enumerate()
+        .filter_map(|(i, c)| {
+            let z = c?.0.round() as i32;
+            let wc = Vec3::new((lo.x + (i % nx) as i32) as f32 + 0.5, (lo.y + (i / nx) as i32) as f32 + 0.5, z as f32 + 0.5);
+            (z >= 0 && hidden(wc)).then_some((i, z))
+        })
+        .collect();
+    if fills.is_empty() {
+        return None;
+    }
+    let top = fills.iter().map(|f| f.1).max()? + 1;
+    let dims = IVec3::new(nx as i32, ny as i32, top);
+    let mut v = Volume::new(dims);
+    for &(i, z) in &fills {
+        for zz in 0..=z {
+            v.set(IVec3::new((i % nx) as i32, (i / nx) as i32, zz), body);
+        }
+    }
+    let voxels = v.cells.iter().filter(|&&c| c != 0).count();
+    let (volume, origin) = (v, IVec3::new(lo.x, lo.y, 0));
+    Some(BuiltPart { region: 0, kind: RegionKind::Ground, name: "ground_hidden".into(), fill: Fill::Ground, block: 1, volume, origin, voxels, completed: fills.len() })
+}
+
 /// Distance (cells) from each set cell of a 2D mask to the nearest unset
 /// cell or the border (two-pass chamfer).
 fn distance_inside(mask: &[bool], nx: usize, ny: usize) -> Vec<f32> {
@@ -1312,7 +1369,7 @@ fn compute(st: &mut State, a: &Value) -> Result<Built> {
         st.regions = vec![Region { id: 1, name: Some("scene".into()), kind: RegionKind::Backdrop, bbox: [0, 0, w - 1, h - 1], pixels: w * h }];
         notes.push("No regions: built the whole picture as one relief. Run analyze_scene, or pass `polygons`, to split it into ground, objects and sky.".into());
     }
-    let plans = plans(&st.regions, a)?;
+    let mut plans = plans(&st.regions, a)?;
     if plans.is_empty() {
         bail!("no regions to build (sky regions are never built)");
     }
@@ -1407,9 +1464,36 @@ fn compute(st: &mut State, a: &Value) -> Result<Built> {
         let mut zs: Vec<f32> = ids.iter().step_by((ids.len() / 20_000).max(1)).map(|&i| photo_pts[i].z * place.scale).collect();
         let tall = percentile(&mut zs, 0.98) - percentile(&mut zs, 0.02);
         if tall > 1.0 && tall < HERO {
-            size = (size * HERO / tall).min(320.0).round();
+            size = (size * HERO / tall).min(480.0).round();
             place = choose_placement(&samples, size);
             notes.push(format!("Size {size}: chosen so `{}` is about {HERO} voxels tall (pass `size` to override).", hero.name));
+        }
+    }
+    // Level of detail like the picture's own: a region k times farther than
+    // the main object covers k times fewer pixels per unit, so it gets
+    // blocks about k voxels wide (unless `detail` set it).
+    if let Some(k) = hero {
+        let median = |ids: &[usize]| {
+            let mut d: Vec<f32> = ids.iter().step_by((ids.len() / 5000).max(1)).map(|&i| depth[i]).collect();
+            if d.is_empty() { None } else { Some(percentile(&mut d, 0.5)) }
+        };
+        if let Some(near) = median(&surfaces[k]) {
+            let mut coarse = Vec::new();
+            for (plan, ids) in plans.iter_mut().zip(&surfaces) {
+                let given = get(a, "detail").and_then(Value::as_array).is_some_and(|l| l.iter().any(|d| d.get("region").is_some_and(|r| find_region(&st.regions, r).ok() == Some(plan.id))));
+                if given || plan.block != 1 {
+                    continue;
+                }
+                let Some(d) = median(ids) else { continue };
+                let block = ((d / near) * 0.7).floor().clamp(1.0, 4.0) as i32;
+                if block > 1 {
+                    plan.block = block;
+                    coarse.push(format!("`{}` {block}", plan.name));
+                }
+            }
+            if !coarse.is_empty() {
+                notes.push(format!("Far regions use bigger blocks, as the picture shows them smaller (`detail` overrides): {}.", coarse.join(", ")));
+            }
         }
     }
     let world: Vec<Vec3> = photo_pts.iter().map(|&p| place.to_world(p)).collect();
@@ -1511,6 +1595,19 @@ fn compute(st: &mut State, a: &Value) -> Result<Built> {
     }
     if parts.is_empty() {
         bail!("nothing was built: every region fell outside the scene");
+    }
+    // Floor hidden behind objects between separately built ground regions.
+    let floor_hidden = |wc: Vec3| {
+        let Some((u, v, dz)) = cam.project(place.to_photo(wc)) else { return false };
+        if u < 0.0 || v < 0.0 || u >= w as f32 || v >= h as f32 {
+            return false;
+        }
+        let i = v as usize * w + u as usize;
+        depth[i] < dz * 0.97 && st.region(labels[i]).is_some_and(|r| r.kind != RegionKind::Sky)
+    };
+    if let Some(p) = complete_floor(&parts, &floor_hidden) {
+        notes.push(format!("Floor hidden behind objects completed as `{}` ({} columns).", p.name, p.completed));
+        parts.push(p);
     }
     let thumb = outline_thumb(&photo.img, labels, 360);
     Ok(Built { parts, colors, glow, cam, place, atmosphere, notes, thumb })

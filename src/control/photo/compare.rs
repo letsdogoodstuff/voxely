@@ -1233,9 +1233,15 @@ fn compare_to_image(ctx: &mut Ctx, a: &Value) -> Result<Vec<Value>> {
         None => out.push("Depth order: too few shared pixels to judge.".to_string()),
     }
     out.push(format!("Score {:.0}/100 = 75% x IoU {:.2} + 25% x color agreement {:.2}.", m.score, m.iou, m.agreement));
-    if !m.subjects.is_empty() {
+    // Parts nothing in the picture shows (completed hidden floor, backs):
+    // fine, and not worth a score.
+    let (unseen, ranked): (Vec<&Stats>, Vec<&Stats>) = m.subjects.iter().partition(|st| st.photo_px == 0 && st.part.is_some() && st.share == 0.0);
+    if !unseen.is_empty() {
+        out.push(format!("Not visible from the photo camera (hidden geometry, not scored): {}.", unseen.iter().map(|st| format!("`{}`", st.name)).collect::<Vec<_>>().join(", ")));
+    }
+    if !ranked.is_empty() {
         out.push("By region, worst first (score = 70% IoU + 20% color + 10% depth; parts with no region: share of their pixels on the scene instead of IoU):".to_string());
-        for (k, st) in m.subjects.iter().enumerate() {
+        for (k, st) in ranked.iter().enumerate() {
             let part = match &st.part {
                 Some(p) if *p != st.name => format!(" (part `{p}`)"),
                 Some(_) => String::new(),

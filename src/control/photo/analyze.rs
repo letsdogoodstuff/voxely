@@ -302,11 +302,15 @@ struct CamFit {
 
 const FLOOR_TOL: f32 = 0.02;
 
+/// Disparity below which depth is too far to tell shape (sky, haze).
+const FAR: f32 = 0.05;
+
 fn estimate_camera(g: &Grid, w: usize, h: usize, fov: Option<f32>, pitch: Option<f32>, range: Option<f32>) -> CamFit {
     let fovs: Vec<f32> = fov.map_or(vec![50.0], |f| vec![f.clamp(5.0, 140.0)]);
     let ranges: Vec<f32> = range.map_or(vec![2.0, 3.0, 4.0, 6.0, 9.0, 14.0, 24.0], |r| vec![r.clamp(1.05, 1000.0)]);
     // Floor candidates: the lower 60% of the picture, opaque.
-    let lower: Vec<usize> = (0..g.w * g.h).filter(|&i| i / g.w >= g.h * 2 / 5 && g.alpha[i] > 0.5).step_by(2).collect();
+    // The farthest depths are flat for any sky or haze, so they aren't floor evidence.
+    let lower: Vec<usize> = (0..g.w * g.h).filter(|&i| i / g.w >= g.h * 2 / 5 && g.alpha[i] > 0.5 && g.disp[i] > FAR).step_by(2).collect();
     let stride = ((g.w * g.h) / 6000).max(1);
     let mut best: Option<(f32, PhotoCam, Plane, f32)> = None;
     let mut tried = Vec::new();
@@ -322,7 +326,7 @@ fn estimate_camera(g: &Grid, w: usize, h: usize, fov: Option<f32>, pitch: Option
             let sq = squareness(&near, pl.n, stride);
             let (p, _) = level(pl.n);
             // Prefer moderate ranges and pitches when the evidence is flat.
-            let score = sq + 0.25 * share - 0.01 * (r / 5.0).ln().powi(2) - 0.05 * ((p - 20.0) / 30.0).powi(2);
+            let score = sq + 0.25 * share - 0.06 * (r / 4.0).ln().powi(2) - 0.05 * ((p - 20.0) / 30.0).powi(2);
             tried.push(format!("range {r}: pitch {p:.0}, floor {:.0}%, square {:.2}", share * 100.0, sq));
             if share > 0.08 && best.as_ref().is_none_or(|b| score > b.0) {
                 best = Some((score, flat, pl, share));
@@ -340,7 +344,8 @@ fn estimate_camera(g: &Grid, w: usize, h: usize, fov: Option<f32>, pitch: Option
         return CamFit { cam, floor: None, confidence: 0.1, how: "no floor found: default camera (pitch 15, range 6); treat positions as rough and pass pitch/range if you know better".to_string() };
     };
     let (p, roll) = level(pl.n);
-    let cam = PhotoCam { pitch: pitch.unwrap_or(p), roll: if roll.abs() > 20.0 { 0.0 } else { roll }, ..flat };
+    // Weak floor evidence tilts the horizon more often than photos do.
+    let cam = PhotoCam { pitch: pitch.unwrap_or(p), roll: if roll.abs() > 20.0 || (share < 0.15 && roll.abs() > 4.0) { 0.0 } else { roll }, ..flat };
     let rot = cam.rotation();
     let floor = Plane { n: rot * pl.n, d: pl.d };
     let conf = (share * 2.0).clamp(0.0, 1.0) * if range.is_some() { 1.0 } else { 0.8 };
@@ -806,7 +811,7 @@ fn analyze_scene(ctx: &mut Ctx, a: &Value) -> Result<Vec<Value>> {
     };
     let sky: Vec<bool> = (0..n).map(|i| g.alpha[i] < 0.5 || backdrop[i]).collect();
     // A plain backdrop isn't a floor to build on.
-    let ground: Vec<bool> = (0..n).map(|i| ground[i] && !sky[i] && !plain).collect();
+    let ground: Vec<bool> = (0..n).map(|i| ground[i] && !sky[i] && !plain && g.disp[i] > FAR).collect();
     let fd = match &fit.floor {
         Some(pl) => pts.iter().map(|p| pl.dist(*p) / p.length().max(1e-6)).collect(),
         _ => vec![1.0; n],
@@ -829,6 +834,12 @@ fn analyze_scene(ctx: &mut Ctx, a: &Value) -> Result<Vec<Value>> {
                 Class::Sky => RegionKind::Sky,
                 Class::Other if backdrop_like => RegionKind::Sky,
                 Class::Other if plain => RegionKind::Object,
+                // Smooth and as far as it gets: open sky, even between towers.
+                Class::Ground | Class::Other if mean_disp < FAR && l_std < 0.06 && y0 < 0.6 => RegionKind::Sky,
+                // Depth models put the sky at zero disparity; a region there
+                // reaching the top edge is sky even with a gradient.
+                Class::Ground | Class::Other if mean_disp < 0.02 && y0 < 0.02 => RegionKind::Sky,
+                Class::Ground if mean_disp < FAR => RegionKind::Backdrop,
                 Class::Ground => RegionKind::Ground,
                 Class::Other if s.islands < 3 && (s.ground > 0.35 * s.n || s.on_floor()) => RegionKind::Ground,
                 Class::Other if mean_disp < 0.08 && y0 < 0.05 && (y0 + y1) < 1.0 && l_std < 0.06 && s.n > 0.02 * n as f32 => RegionKind::Sky,
