@@ -297,6 +297,11 @@ checking after each. checkpoint first so you can roll back.",
     ),
 ];
 
+/// Every topic: (name, one-line summary, body), for the Help menu.
+pub fn topics() -> &'static [(&'static str, &'static str, &'static str)] {
+    TOPICS
+}
+
 pub fn tools() -> Vec<Value> {
     let names: Vec<&str> = TOPICS.iter().map(|t| t.0).collect();
     let summary: Vec<String> = TOPICS.iter().map(|t| format!("{}: {}", t.0, t.1)).collect();

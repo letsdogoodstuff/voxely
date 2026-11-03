@@ -46,9 +46,11 @@ to) links to the release page instead. Builds from source never update themselve
 Open voxely (from Applications on macOS, `voxely.exe` on Windows, the app menu on Linux). It opens your newest project, or
 a new one. Projects live in `~/Documents/voxely` (see [Projects](#projects)).
 
-**Ctrl+K** (Cmd+K on macOS) opens the command palette: type a few letters of any command, project,
-sample or export format, arrow to it and press Enter. **Preferences** (top right) sets the interface
-scale, autosave and updates. `voxely --help` lists every option and hotkey.
+The menu bar (File, Edit, View, World, Window, Help) has every command with its shortcut; items
+that don't apply right now are greyed out. **Ctrl+K** (Cmd+K on macOS) opens the command palette:
+type a few letters of any command, project, sample or export format, arrow to it and press Enter.
+**File ▸ Preferences…** sets the interface scale, autosave and updates. **Help** has the voxel-art
+guides, a keyboard shortcut list and the version. `voxely --help` lists every option and hotkey.
 
 From a terminal:
 
@@ -155,7 +157,7 @@ references saved with it) moves to the Trash. Samples can't be deleted from the 
 
 ## Importing
 
-**Import** in the top bar (Ctrl+Shift+O), or dropping a file on the window, opens the Import
+**File ▸ Import…** (Ctrl+Shift+O), or dropping a file on the window, opens the Import
 window. Pick how to read the file, then **Add as parts** (to the right of the scene, one undo step,
 grouped when the file holds several models) or **New project** (named after the file, with a
 palette made from its colors). Added parts put their colors into unused palette slots, or match the

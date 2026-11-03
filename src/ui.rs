@@ -124,6 +124,13 @@ pub enum Command {
     ToggleWorld,
     /// Show or hide the Preferences window [Ctrl+,].
     Preferences,
+    /// Ask, then reopen the project's saved file, dropping the changes.
+    Revert,
+    RevertConfirmed,
+    /// Show the project's file in the Finder / Explorer.
+    Reveal,
+    /// Open one of the Help windows (again: bring it up front).
+    Help(Help),
     /// Edit this node's model (a group's first model).
     EditPart(usize),
     Tree(crate::outline::TreeOp),
@@ -196,6 +203,15 @@ pub enum Panel {
     Timeline,
     Agents,
     PaletteLibrary,
+}
+
+/// The Help menu's windows.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Help {
+    /// A craft guide, by topic index (see `control::guide::topics`).
+    Guide(usize),
+    Shortcuts,
+    About,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -654,41 +670,13 @@ fn heading(ui: &mut Ui, text: &str) {
     ui.separator();
 }
 
-/// Top bar: mode tabs, project name, history and file commands.
-/// `history` is whether undo and redo are possible.
-pub fn top_bar(ui: &mut Ui, modeling: &mut bool, name: &str, history: (bool, bool), cmds: &mut Vec<Command>) {
-    ui.horizontal(|ui| {
-        ui.selectable_value(modeling, true, egui::RichText::new("Model").size(16.0)).on_hover_text("F1");
-        ui.selectable_value(modeling, false, egui::RichText::new("Render").size(16.0)).on_hover_text("F1");
-        ui.add_space(24.0);
-        ui.label(egui::RichText::new(name).strong());
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            command(ui, cmds, "Preferences", "Preferences [Ctrl+,]", Command::Preferences);
-            command(ui, cmds, "Commands", "Search and run any command [Ctrl+K]", Command::CommandPalette);
-            ui.separator();
-            command(ui, cmds, "Save As", "Save as [Ctrl+Shift+S]", Command::SaveAs);
-            command(ui, cmds, "Save", "Save [Ctrl+S]", Command::Save);
-            command(ui, cmds, "Import", "Import another voxel format, a mesh, a heightmap, slices or a picture [Ctrl+Shift+O]", Command::ImportPick);
-            command(ui, cmds, "Open", "Open [Ctrl+O]", Command::Open);
-            command(ui, cmds, "New", "New [Ctrl+P]", Command::New);
-            ui.separator();
-            if ui.add_enabled(history.1, egui::Button::new("Redo")).on_hover_text("Redo [Ctrl+Y]").clicked() {
-                cmds.push(Command::Redo);
-            }
-            if ui.add_enabled(history.0, egui::Button::new("Undo")).on_hover_text("Undo [Ctrl+Z]").clicked() {
-                cmds.push(Command::Undo);
-            }
-        });
-    });
-}
-
 /// The Preferences window. `autosave` is (on, edits between saves).
 /// Returns true when a preference changed.
 pub fn preferences_window(ctx: &egui::Context, open: &mut bool, prefs: &mut crate::prefs::Prefs, in_use: f32, autosave: &mut (bool, usize)) -> bool {
     let before = (prefs.clone(), *autosave);
-    // Under the Preferences button, at the right of the top bar.
+    // Under the File menu, at the left of the menu bar.
     let window = egui::Window::new("Preferences").open(open).collapsible(false).resizable(false);
-    window.anchor(egui::Align2::RIGHT_TOP, [-8.0, 40.0]).show(ctx, |ui| {
+    window.anchor(egui::Align2::LEFT_TOP, [8.0, 40.0]).show(ctx, |ui| {
         ui.label(egui::RichText::new("Interface scale").strong());
         ui.horizontal_wrapped(|ui| {
             for s in crate::prefs::SCALES {

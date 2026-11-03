@@ -63,6 +63,10 @@ pub struct EditState {
     pub agent: crate::agents::AgentState,
     pub prefs: crate::prefs::Prefs,
     pub prefs_open: bool,
+    /// The Help window that is up (guides, shortcuts, About).
+    pub help: Option<ui::Help>,
+    /// Revert to Saved is waiting for its confirmation.
+    pub confirm_revert: bool,
     /// The interface scale in use (the chosen one, unless the window is
     /// too narrow for it).
     pub ui_scale: f32,
@@ -220,6 +224,8 @@ impl EditState {
             command_palette: Default::default(),
             prefs: crate::prefs::Prefs::default(),
             prefs_open: false,
+            help: None,
+            confirm_revert: false,
             ui_scale: 1.0,
             transform_text: ui::TransformText::default(),
             palette: ui::PaletteState::default(),
@@ -1422,6 +1428,31 @@ pub fn run_command(cmd: Command, r: &mut Renderer, scene: &mut Scene, ed: &mut E
             ed.prefs_open ^= true;
             false
         }
+        Command::Revert => {
+            if ed.dirty.is_dirty() && ed.save_path.is_file() {
+                ed.confirm_revert = true;
+            } else {
+                ed.say("Nothing to revert: the project matches its file");
+            }
+            false
+        }
+        Command::RevertConfirmed => {
+            ed.confirm_revert = false;
+            let path = ed.save_path.clone();
+            ed.discard = true;
+            run_command(Command::OpenPath(path), r, scene, ed);
+            ed.discard = false;
+            false
+        }
+        Command::Reveal => {
+            let path = if ed.save_path.is_file() { ed.save_path.clone() } else { workspace_dir() };
+            crate::menu::reveal(&path);
+            false
+        }
+        Command::Help(h) => {
+            ed.help = Some(h);
+            false
+        }
         Command::ToggleWorld => match scene.mode {
             Mode::Edit(_) => set_mode(scene, ed, None),
             Mode::World => match scene.picked.first().copied().or_else(|| scene.world.models().first().copied()) {
@@ -2047,7 +2078,8 @@ pub fn build_ui(
             let editing = scene.editing().is_some();
             let history = (editing && ed.editor.can_undo() || scene.can_undo_tree(), editing && ed.editor.can_redo() || scene.can_redo_tree());
             let name = if ed.dirty.is_dirty() { format!("{} \u{2022}", ed.name()) } else { ed.name() };
-            ui::top_bar(ui, &mut modeling, &name, history, cmds);
+            let iso = is_iso(r);
+            crate::menu::bar(ui, crate::menu::Bar { r, scene, ed, modeling: &mut modeling, name: &name, history, iso }, cmds);
             if r.modeler.is_some() && modeling != was {
                 r.modeling = modeling;
                 ed.enabled = modeling;
@@ -2152,6 +2184,8 @@ pub fn build_ui(
         m.boxes = model_boxes(scene, m.options.wire);
     }
     confirm_delete(ui.ctx(), ed, cmds);
+    crate::menu::confirm_revert(ui.ctx(), ed, cmds);
+    crate::menu::windows(ui.ctx(), ed);
     confirm_unsaved(ui.ctx(), ed, cmds);
     actions.viewport = Some(ui.available_rect_before_wrap());
     draw_overlay(&ui.ctx().layer_painter(egui::LayerId::background()), r, scene, ed, ppp);
@@ -2177,9 +2211,9 @@ pub fn paint_egui(
     ctx: &egui::Context,
     view: &wgpu::TextureView,
     size_in_pixels: [u32; 2],
-    out: egui::FullOutput,
+    mut out: egui::FullOutput,
 ) {
-    let jobs = ctx.tessellate(out.shapes, out.pixels_per_point);
+    let jobs = ctx.tessellate(std::mem::take(&mut out.shapes), out.pixels_per_point);
     let screen = egui_wgpu::ScreenDescriptor { size_in_pixels, pixels_per_point: out.pixels_per_point };
     for (id, deltas) in &out.textures_delta.set {
         for delta in deltas {
@@ -2208,6 +2242,8 @@ pub fn paint_egui(
     for id in &out.textures_delta.free {
         egui_renderer.free_texture(id);
     }
+    // All applied (epaint's debug build checks when the deltas drop).
+    out.textures_delta.clear();
 }
 
 struct Gfx {

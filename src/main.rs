@@ -20,6 +20,7 @@ mod import;
 mod layers;
 mod grid;
 mod mcp;
+mod menu;
 mod modeler;
 mod outline;
 mod ops;
